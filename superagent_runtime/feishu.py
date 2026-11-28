@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS feishu_incoming(
  message_id TEXT PRIMARY KEY, payload TEXT NOT NULL,
- state TEXT NOT NULL DEFAULT 'ready', error TEXT);
+ state TEXT NOT NULL DEFAULT 'ready');
 CREATE TABLE IF NOT EXISTS feishu_links(
  message_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, task_id TEXT NOT NULL REFERENCES sessions(id));
 CREATE TABLE IF NOT EXISTS feishu_deliveries(
@@ -107,8 +107,8 @@ class FeishuGateway:
             try:
                 normalized = self.normalize(db, event)
             except (ValueError, KeyError, TypeError):
-                # 在领取消息的同一事务内标记格式错误，避免误标记另一条已被并发处理的消息。
-                db.execute("UPDATE feishu_incoming SET state='failed',error='消息格式无效' WHERE message_id=?",
+                # 在当前事务中将坏消息标记为 failed，通过日志记录格式错误，后续消息仍可继续接入。
+                db.execute("UPDATE feishu_incoming SET state='failed' WHERE message_id=?",
                            (row["message_id"],))
                 logger.warning("飞书消息 %s 格式无效，已保存失败标记", row["message_id"])
                 return True
