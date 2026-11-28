@@ -1,0 +1,6 @@
+SuperAgent Runtime — Python implementation
+Based on behavioral interfaces and examples from Vercel Labs durable-harness
+https://github.com/vercel-labs/durable-harness
+Upstream project license: Apache License, Version 2.0 (see LICENSE).
+This project provides a Python implementation with a local SQLite execution backend
+and a separate Git repair/review example. It is not an official Vercel release.

@@ -1,0 +1,380 @@
+"""持久步骤、后台作业及逻辑 Thread 的公共执行接口。"""
+
+import json
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+
+from .store import LostLease, Suspend, pack
+
+
+class Lease:
+    """每次状态提交都校验认领代次；后台续租与执行函数使用独立连接。"""
+
+    def __init__(self, store, table, row, ttl):
+        self.store, self.table, self.row, self.ttl = store, table, row, ttl
+
+    def check(self, db):
+        valid = db.execute(
+            f"SELECT 1 FROM {self.table} WHERE id=? AND epoch=? AND state='running' AND until>?",
+            (self.row["id"], self.row["epoch"], time.time()),
+        ).fetchone()
+        if not valid:
+            raise LostLease()
+
+    @contextmanager
+    def write(self):
+        with self.store.transaction() as db:
+            self.check(db)
+            yield db
+
+    def renew(self, stop):
+        while not stop.wait(self.ttl / 3):
+            try:
+                with self.write() as db:
+                    db.execute(
+                        f"UPDATE {self.table} SET until=? WHERE id=?",
+                        (time.time() + self.ttl, self.row["id"]),
+                    )
+            except LostLease:
+                return
+
+
+class Turn:
+    def __init__(self, lease):
+        self.lease = lease
+        self.store = lease.store
+        self.id, self.session_id = lease.row["id"], lease.row["sid"]
+        self.prompt = json.loads(lease.row["prompt"])
+        self.used = set()
+
+    def initial_prompt(self):
+        """取本 Session 首轮的原始输入。输入在入队时已固定，与该轮是否成功无关。"""
+        with self.store.connection() as db:
+            row = db.execute(
+                "SELECT prompt FROM turns WHERE sid=? ORDER BY id LIMIT 1", (self.session_id,)
+            ).fetchone()
+            return json.loads(row["prompt"])
+
+    def history(self):
+        """当前轮以前的已完成问答；重放时排除当前轮和后续排队消息。"""
+        with self.store.connection() as db:
+            rows = db.execute(
+                """SELECT prompt,output FROM turns WHERE sid=? AND id<? AND state='done'
+                   AND coalesce(json_extract(output,'$.handed_back'),0)=0 ORDER BY id""",
+                (self.session_id, self.id),
+            )
+            return [(json.loads(r[0]), json.loads(r[1])) for r in rows]
+
+    def _open(self, db, key, spec):
+        if not key or key in self.used:
+            raise ValueError(f"本轮步骤键应唯一且非空: {key!r}")
+        self.used.add(key)
+        row = db.execute(
+            "SELECT * FROM steps WHERE turn=? AND key=?", (self.id, key)
+        ).fetchone()
+        if row and row["spec"] != pack(spec):
+            raise ValueError(f"步骤 {key} 的类型或输入与持久记录不一致")
+        if row and row["state"] == "failed":
+            raise RuntimeError(json.loads(row["value"]))
+        if not row:
+            db.execute(
+                "INSERT INTO steps VALUES(?,?,?,'running',NULL)",
+                (self.id, key, pack(spec)),
+            )
+        return row
+
+    def _done(self, db, key, value):
+        db.execute(
+            "UPDATE steps SET state='done',value=? WHERE turn=? AND key=?",
+            (pack(value), self.id, key),
+        )
+
+    def effect(self, key, call, *, inputs=None, replay="never"):
+        """在事务外执行用户函数。若上次退出时结果未知，仅 safe 策略允许自动重发。"""
+        policy(replay)
+        uncertain = False
+        with self.lease.write() as db:
+            row = self._open(db, key, ["effect", inputs, replay])
+            if row and row["state"] == "done":
+                return json.loads(row["value"])
+            if row and replay == "never":
+                db.execute(
+                    "UPDATE steps SET state='review' WHERE turn=? AND key=?",
+                    (self.id, key),
+                )
+                db.execute("UPDATE turns SET state='review' WHERE id=?", (self.id,))
+                self.store.event(
+                    db, self.session_id, "step.uncertain", {"turn": self.id, "key": key}
+                )
+                self.store.task_event(db, self.session_id, self.id, "task.review")
+                uncertain = True
+        if uncertain:
+            raise Suspend()
+        result = call()
+        with self.lease.write() as db:
+            self._done(db, key, result)
+            self.store.event(
+                db, self.session_id, "step.completed", {"turn": self.id, "key": key}
+            )
+        return result
+
+    def atomic(self, key, inputs, call):
+        """协调工具的数据库副作用和步骤结果在同一租约事务内提交。"""
+        with self.lease.write() as db:
+            previous = self._open(db, key, ["atomic", inputs])
+            if previous and previous["state"] == "done":
+                return json.loads(previous["value"])
+            value = call(db)
+            self._done(db, key, value)
+            return value
+
+    def start_job(self, key, name, args, *, replay="never", notify=True):
+        """后台启动立即返回稳定 ID，任务轮次可以继续执行，作业由工具进程认领。"""
+        policy(replay)
+        with self.lease.write() as db:
+            old = self._open(db, key, ["background", name, args, replay, notify])
+            if old and old["state"] == "done":
+                return json.loads(old["value"])
+            job_id = uuid.uuid4().hex
+            db.execute(
+                "INSERT INTO jobs(id,turn,key,name,args,policy,state) VALUES(?,?,?,?,?,?,'ready')",
+                (job_id, self.id, key, name, pack(args), replay),
+            )
+            db.execute("INSERT INTO background_jobs(job_id,sid,notify) VALUES(?,?,?)", (job_id, self.session_id, int(notify)))
+            value = {"job_id": job_id, "state": "ready"}
+            self._done(db, key, value)
+            return value
+
+    def model(self, key, call, *, inputs=None):
+        """冻结此模型边界接收的插话；重放旧边界时新来的插话留给下一次模型调用。"""
+        with self.lease.write() as db:
+            boundary = "@inbox/" + key
+            row = self._open(db, boundary, ["model-inbox", key])
+            if row is None:
+                rows = db.execute(
+                    "SELECT seq,body FROM inbox WHERE turn=? AND placement IS NULL ORDER BY seq",
+                    (self.id,),
+                ).fetchall()
+                messages = [json.loads(r["body"]) for r in rows]
+                db.execute(
+                    "UPDATE inbox SET placement=? WHERE turn=? AND placement IS NULL",
+                    (boundary, self.id),
+                )
+                self._done(db, boundary, messages)
+            else:
+                messages = json.loads(row["value"])
+        return self.effect(
+            key,
+            lambda: call(messages),
+            inputs=["model", inputs, messages],
+            replay="safe",
+        )
+
+    def emit(self, key, data):
+        """输出事件和步骤完成一起提交，防止重放重复发布。"""
+        with self.lease.write() as db:
+            if not self._open(db, key, ["emit", data]):
+                self.store.event(
+                    db, self.session_id, "output", {"turn": self.id, "data": data}
+                )
+                self._done(db, key, None)
+
+    def run_job(self, key, name, args, *, replay="never"):
+        """作业 ID、步骤和挂起状态在同一事务建立，退出时作业仍可被其他进程领取。"""
+        policy(replay)
+        with self.lease.write() as db:
+            row = self._open(db, key, ["job", name, args, replay])
+            if row and row["state"] == "done":
+                return json.loads(row["value"])
+            if not row:
+                job = uuid.uuid4().hex
+                db.execute(
+                    "INSERT INTO jobs(id,turn,key,name,args,policy,state) VALUES(?,?,?,?,?,?,'ready')",
+                    (job, self.id, key, name, pack(args), replay),
+                )
+                db.execute(
+                    "UPDATE steps SET state='waiting' WHERE turn=? AND key=?",
+                    (self.id, key),
+                )
+                self.store.event(
+                    db,
+                    self.session_id,
+                    "job.queued",
+                    {"turn": self.id, "job": job, "key": key},
+                )
+                self.store.task_event(
+                    db, self.session_id, self.id, "task.waiting_tool", job_id=job, tool=name
+                )
+            db.execute("UPDATE turns SET state='waiting' WHERE id=?", (self.id,))
+        raise Suspend()
+
+    def spawn(self, key, prompt):
+        """创建独立会话与首轮请求；父轮重放时取回原子会话 ID。"""
+        with self.lease.write() as db:
+            row = self._open(db, key, ["spawn", prompt])
+            if row:
+                return json.loads(row["value"])
+            sid = uuid.uuid4().hex
+            self.store.new_session(db, sid, self.session_id)
+            self.store.new_turn(db, sid, prompt)
+            self._done(db, key, sid)
+            return sid
+
+    def join(self, key, sid):
+        """等待指定 Thread 的首轮结果；注册等待和检查结果共用一个写事务。"""
+        with self.lease.write() as db:
+            step = self._open(db, key, ["join", sid])
+            if step and step["state"] == "done":
+                return json.loads(step["value"])
+            row = db.execute(
+                "SELECT * FROM turns WHERE sid=? ORDER BY id LIMIT 1", (sid,)
+            ).fetchone()
+            if not row or sid == self.session_id:
+                raise ValueError("无效的 Thread 依赖")
+            if row["state"] == "failed":
+                raise RuntimeError(row["error"])
+            if row["state"] == "done":
+                value = json.loads(row["output"])
+                self._done(db, key, value)
+                return value
+            db.execute(
+                "UPDATE turns SET state='waiting',wait_sid=? WHERE id=?", (sid, self.id)
+            )
+        raise Suspend()
+
+
+def policy(value):
+    if value not in ("safe", "never"):
+        raise ValueError("replay 只接受 safe 或 never")
+
+
+class Job:
+    """提供稳定的作业 ID、最近一次进度及受认领代次保护的进度提交。"""
+
+    def __init__(self, lease):
+        self.lease = lease
+        self.id = lease.row["id"]
+        self.progress = json.loads(lease.row["progress"] or "null")
+
+    def checkpoint(self, progress):
+        with self.lease.write() as db:
+            db.execute(
+                "UPDATE jobs SET progress=? WHERE id=?", (pack(progress), self.id)
+            )
+            # 保存进度和发布事件共用作业租约。接管者会从该进度继续，已提交的段无需再发布。
+            turn = self.lease.row["turn"]
+            sid = db.execute("SELECT sid FROM turns WHERE id=?", (turn,)).fetchone()[0]
+            self.lease.store.task_event(
+                db, sid, turn, "task.progress", job_id=self.id, progress=progress
+            )
+        self.progress = progress
+
+
+def finish_turn(ctx, value, error=None):
+    with ctx.lease.write() as db:
+        db.execute(
+            "UPDATE turns SET state=?,output=?,error=? WHERE id=?",
+            ("failed" if error else "done", pack(value), error, ctx.id),
+        )
+        ctx.store.event(
+            db,
+            ctx.session_id,
+            "turn.failed" if error else "turn.done",
+            {"turn": ctx.id, "error": error, "result": value},
+        )
+        # 最终结果与轮次状态一起提交，SSE 回放和故障接管都看到同一条结果。
+        transferred = isinstance(value, dict) and value.get("handed_back")
+        ctx.store.task_event(
+            db, ctx.session_id, ctx.id, "task.failed" if error else "task.handed_back" if transferred else "task.succeeded",
+            **({"error": error} if error else {"result": value}),
+        )
+        # 最后一次模型调用之后收到的插话仍须得到答复，为其建立后续轮次。
+        late = db.execute(
+            "SELECT seq,body FROM inbox WHERE turn=? AND placement IS NULL ORDER BY seq",
+            (ctx.id,),
+        ).fetchall()
+        for msg in late:
+            new = ctx.store.new_turn(db, ctx.session_id, json.loads(msg["body"]))
+            db.execute(
+                "UPDATE inbox SET turn=?,placement='@prompt' WHERE seq=?",
+                (new, msg["seq"]),
+            )
+        db.execute(
+            "UPDATE turns SET state='ready',wait_sid=NULL WHERE state='waiting' AND wait_sid=?",
+            (ctx.session_id,),
+        )
+
+
+def finish_job(lease, result, error=None):
+    row = lease.row
+    with lease.write() as db:
+        state = "failed" if error else "done"
+        db.execute("UPDATE jobs SET state=? WHERE id=?", (state, row["id"]))
+        db.execute("INSERT INTO job_outputs VALUES(?,?,?)", (row["id"], pack(result), error))
+        background = db.execute("SELECT sid FROM background_jobs WHERE job_id=?", (row["id"],)).fetchone()
+        if background:
+            # 后台步骤已在启动时完成，保留其中的 Job ID。完成通知排到同 Session 后续轮。
+            lease.store.notify_job(db, row["id"])
+            lease.store.event(db, background["sid"], "job." + state, {"job": row["id"], "turn": row["turn"]})
+            return
+        db.execute(
+            "UPDATE steps SET state=?,value=? WHERE turn=? AND key=?",
+            (state, pack(error or result), row["turn"], row["key"]),
+        )
+        sid = db.execute(
+            "UPDATE turns SET state='ready' WHERE id=? AND state='waiting' RETURNING sid",
+            (row["turn"],),
+        ).fetchone()[0]
+        lease.store.event(
+            db,
+            sid,
+            "job." + state,
+            {"turn": row["turn"], "job": row["id"], "key": row["key"]},
+        )
+        # 工具退出后唤醒原轮次，继续按原会话和原队列顺序认领。
+        lease.store.task_event(db, sid, row["turn"], "task.queued", job_id=row["id"])
+
+
+def run_worker(
+    store, run_turn=None, *, tools=None, lease_seconds=10, poll=0.1, once=False, queue="worker"
+):
+    """一个进程运行一个角色。普通异常会写入持久记录；崩溃由租约到期接管。"""
+    if (run_turn is None) == (tools is None) or lease_seconds <= 0 or poll <= 0 or queue not in ("worker", "router"):
+        raise ValueError("必须指定一个角色，时间参数须为正数")
+    table = "turns" if tools is None else "jobs"
+    while True:
+        row = store.claim(table, lease_seconds, tuple(tools or ()), queue)
+        if row:
+            lease = Lease(store, table, row, lease_seconds)
+            stop = threading.Event()
+            heartbeat = threading.Thread(target=lease.renew, args=(stop,), daemon=True)
+            heartbeat.start()
+            try:
+                if tools is None:
+                    ctx = Turn(lease)
+                    try:
+                        result = run_turn(ctx)
+                        finish_turn(ctx, result)
+                    except (LostLease, Suspend):
+                        raise
+                    except Exception as exc:
+                        finish_turn(ctx, None, f"{type(exc).__name__}: {exc}")
+                else:
+                    try:
+                        result = tools[row["name"]](Job(lease), json.loads(row["args"]))
+                        finish_job(lease, result)
+                    except LostLease:
+                        raise
+                    except Exception as exc:
+                        finish_job(lease, None, f"{type(exc).__name__}: {exc}")
+            except (Suspend, LostLease):
+                pass
+            finally:
+                stop.set()
+                heartbeat.join()
+        if once:
+            return bool(row)
+        if not row:
+            time.sleep(poll)
