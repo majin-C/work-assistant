@@ -160,7 +160,7 @@ def test_feishu_delivery_reuses_uuid_after_failure_and_lost_ack(tmp_path):
 def test_bad_feishu_message_does_not_block_next_message(tmp_path):
     store = Store(tmp_path / "db")
     gateway = FeishuGateway(store, API())
-    # 收件表只保存消息与处理状态，失败分支必须在没有 error 列的真实数据库上正常执行。
+    # 收件表只保存消息与处理状态
     with store.connection() as db:
         assert [row["name"] for row in db.execute("PRAGMA table_info(feishu_incoming)")] == [
             "message_id", "payload", "state",
