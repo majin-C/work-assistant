@@ -9,17 +9,17 @@ description = "SQLite-backed durable agent sessions and local worker processes"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115,<1",
+    "jsonschema>=4,<5",
     "lark-oapi>=1.6,<2",
     "openai>=1.109,<3",
-    "pi-agent==0.53.0",
-    "pi-ai==0.53.0",
     "pillow>=11,<13",
     "pydantic>=2,<3",
     "python-dotenv>=1,<2",
     "uvicorn>=0.29,<1",
 ]
-license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE"]
+# 自有代码采用 Apache-2.0；随发行包收录的 Pi 源码保留 MIT 许可和来源说明。
+license = "Apache-2.0 AND MIT"
+license-files = ["LICENSE", "NOTICE", "vendor/LICENSE.pi-mono", "vendor/README.md"]
 readme = "README.md"
 
 [project.optional-dependencies]
@@ -29,12 +29,11 @@ test = ["pytest>=8"]
 superagent = "superagent_runtime.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["superagent_runtime*"]
+# 两个 Pi 包与主程序一同进入 wheel，普通安装即可使用，不需要另装同名发行包。
+# vendor 没有包入口，因此项目根目录扫描不会把它当成新的顶层命名空间。
+where = [".", "vendor"]
+include = ["superagent_runtime*", "pi_agent*", "pi_ai*"]
+namespaces = false
 
 [tool.setuptools.package-data]
 superagent_runtime = ["sandbox/Dockerfile", "sandbox/*.py", "skills/*/SKILL.md"]
-
-# 使用同级目录中的 Python Pi 源码，避免安装同名的其他发行包。
-[tool.uv.sources]
-pi-agent = { path = "../pi-mono-python-main/packages/agent", editable = true }
-pi-ai = { path = "../pi-mono-python-main/packages/ai", editable = true }

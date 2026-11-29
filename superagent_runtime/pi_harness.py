@@ -1,7 +1,7 @@
-"""用本地 Python Pi 驱动模型和工具循环，SQLite 负责业务任务的持久恢复。
+"""用项目内置的 Python Pi 驱动模型和工具循环，SQLite 负责业务任务的持久恢复。
 
-Pi 的 AgentHarness v4 仍是 scaffold，因此这里使用已实现的 run_agent_loop、
-工具协议和 compaction 模块。适配器只连接模型传输、检查点和现有工具权限。
+所需 Pi 源码位于 vendor/，由主项目正常打包安装；这里只连接已实现的
+run_agent_loop、工具协议、compaction、模型传输和检查点，不加载外部源码目录。
 """
 
 import asyncio

@@ -1,5 +1,0 @@
-# 在 python-SuperAgent 根目录执行 pip install -r requirements-local.txt。
-# pip 同时解析两个本地包，Pi 的内部依赖也会指向这里给定的源码。
--e ../pi-mono-python-main/packages/ai
--e ../pi-mono-python-main/packages/agent
--e .[test]

@@ -4,3 +4,10 @@ https://github.com/vercel-labs/durable-harness
 Upstream project license: Apache License, Version 2.0 (see LICENSE).
 This project provides a Python implementation with a local SQLite execution backend
 and a separate Git repair/review example. It is not an official Vercel release.
+
+This distribution also contains a subset of pi-mono-python (package version 0.53.0):
+https://github.com/openxjarvis/pi-mono-python
+The Python port declares the MIT license and mirrors pi-mono:
+https://github.com/badlogic/pi-mono
+See vendor/LICENSE.pi-mono for the upstream license and vendor/README.md for
+the copied components, provenance and local changes. This is not an official Pi release.

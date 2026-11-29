@@ -1,8 +1,8 @@
 # Python Pi harness 接入
 
-本项目直接依赖同级 `pi-mono-python-main/packages/agent` 和 `packages/ai`，版本均为 0.53.0。按根目录 `requirements-local.txt` 安装；移动项目时也要保留该源码目录。没有复制 Pi 源码，也没有运行时修改 `sys.path`。
+本项目所需的 Python Pi 源码已经收录到 `vendor/pi_agent` 和 `vendor/pi_ai`，源快照的两个包版本均为 0.53.0。直接运行 `python -m pip install -e ".[test]"`，或安装构建好的主项目 wheel；Pi 包与主程序一同安装，不依赖项目之外的源码目录，也不修改运行时 `sys.path`。第三方代码的来源、许可和修改范围见 [vendor/README.md](../vendor/README.md)。
 
-本地 Pi 的 `AgentHarness` v4 目前仍是 scaffold，`prompt()`、`resume()` 和 `compact()` 会抛 `HarnessNotImplemented`。生产入口使用已经实现的 `pi_agent.run_agent_loop`、Pi 工具协议以及 `pi_agent.harness.compaction`，不调用上述占位接口。
+收录范围为真实使用的 `pi_agent.run_agent_loop`、Pi 工具协议、`pi_agent.harness.compaction` 及它们的传递依赖。上游尚未完成的 `AgentHarness` v4、命令行、宿主机文件工具和其他厂商模型 SDK 没有收录。Pi 协议层由应用显式注册 `DeepSeekProvider`。
 
 ## 职责与数据流
 

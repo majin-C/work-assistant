@@ -16,6 +16,7 @@ python-SuperAgent/
 │   └── examples/          运行库演示
 ├── tests/                 自动化回归和可选集成测试
 ├── docs/                  架构、工具、扩展及验收文档
+├── vendor/                随项目打包的 Pi 循环、模型协议和压缩依赖
 ├── .env.example          环境变量模板
 └── pyproject.toml        依赖、打包和 CLI 入口
 ```
@@ -24,11 +25,11 @@ python-SuperAgent/
 
 ## 启动聊天演示
 
-在 Windows PowerShell 中进入项目根目录。需要 Python 3.11+、SQLite 3.35+、Docker Linux 引擎和 DeepSeek API 密钥。同级目录须保留 `pi-mono-python-main` 源码，安装会直接引用其中的 `pi-agent` 和 `pi-ai`。先安装项目并创建本机配置。编辑 `.env`，填写 `DEEPSEEK_API_KEY`，启用飞书时再填写其两项应用凭证。
+在 Windows PowerShell 中进入项目根目录。需要 Python 3.11+、SQLite 3.35+、Docker Linux 引擎和 DeepSeek API 密钥。Pi 所需源码已收录到项目的 `vendor/`，与主程序一起安装，复制或克隆本项目即可。先安装项目并创建本机配置。编辑 `.env`，填写 `DEEPSEEK_API_KEY`，启用飞书时再填写其两项应用凭证。
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-local.txt
+.\.venv\Scripts\python.exe -m pip install -e ".[test]"
 if (-not (Test-Path -LiteralPath '.env')) {
     Copy-Item -LiteralPath '.env.example' -Destination '.env'
 }
@@ -121,4 +122,4 @@ $env:SUPERAGENT_TEST_DEEPSEEK = '1'
 
 ## 许可证和参考实现
 
-项目采用 Apache License 2.0。Router、Worker 和工具接口参考 DeepSeek SuperAgent 原型，持久步骤和恢复机制参考 Vercel Labs 的 durable-harness。 [LICENSE](LICENSE) · [NOTICE](NOTICE) · [DSH 原型](https://github.com/deepseek-ai/dsh-superagent-prototype) · [durable-harness](https://github.com/vercel-labs/durable-harness)
+项目自有代码采用 Apache License 2.0，内置 Pi 源码保留 MIT 许可。Router、Worker 和工具接口参考 DeepSeek SuperAgent 原型，持久步骤和恢复机制参考 Vercel Labs 的 durable-harness。 [LICENSE](LICENSE) · [NOTICE](NOTICE) · [Pi 来源与修改说明](vendor/README.md) · [DSH 原型](https://github.com/deepseek-ai/dsh-superagent-prototype) · [durable-harness](https://github.com/vercel-labs/durable-harness)

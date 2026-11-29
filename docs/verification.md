@@ -1,5 +1,13 @@
 # 测试与验收记录
 
+## 2026-11-29 Pi 源码随项目交付
+
+- 将 Pi 循环、工具协议、压缩算法及传递依赖共 39 个 Python 源文件收录到 `vendor/pi_agent` 和 `vendor/pi_ai`。包入口只导出实际使用的接口，模型协议层由服务显式注册 DeepSeek Provider。来源、MIT 许可与本地修改范围保存在 `vendor/README.md` 和 `vendor/LICENSE.pi-mono`。
+- 删除同级目录的 uv 引用、独立 Pi 发行包依赖及旧 `requirements-local.txt`。标准安装命令为 `python -m pip install -e ".[test]"`；主项目 wheel 和源码发行包均包含所需 Pi 源码。逐文件直接比较 39 份源码与发行包内容通过，许可证和来源说明也进入 wheel。
+- 在项目 `build/pi-bundle-validation/env` 创建全新虚拟环境，只安装主项目 wheel 与声明的普通依赖。确认没有单独安装 `pi-agent`、`pi-ai`，全部 39 个已加载 Pi 模块来自该环境中的 wheel，未导入其他厂商 SDK。
+- 从源码目录外使用独立环境执行 `python -I -m pytest -q -rs -p no:cacheprovider --tb=short <项目测试目录>`：**82 项通过、7 项可选联调跳过，耗时 54.03 秒**。Windows 子进程测试使用标准 pytest 导入模式。新增回归用例检查 Pi 模块加载位置，防止其他目录的 editable 安装掩盖缺失文件。
+- 当前开发 `.venv` 已重新安装主项目，移除原先两个 Pi editable 发行包；确认 Pi 导入全部指向本项目的 `vendor/`。开发环境与独立 wheel 环境的 `pip check` 均通过，主程序和测试的 Ruff 检查通过。
+
 ## 2026-11-29 Python Pi harness 接入
 
 - 使用本地 `pi-agent` / `pi-ai` 0.53.0 的真实 Agent 循环、工具协议和 compaction；删除原手写模型循环。新增 `agent_contexts` 表保存各 Session 的模型上下文，业务数据库现在共八张表。

@@ -4,6 +4,8 @@
 """
 
 import json
+import sys
+from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
@@ -13,6 +15,20 @@ from superagent_runtime import Store, llm, run_worker
 from superagent_runtime import pi_harness as harness
 from superagent_runtime.runtime import Lease, Turn
 from superagent_runtime.store import LostLease, pack
+
+
+def test_pi_modules_are_loaded_from_the_runtime_installation():
+    """阻止同级源码的 editable 安装掩盖缺失的内置 Pi 文件。
+
+    开发安装中 Pi 位于项目根目录的 vendor/，wheel 安装中位于与主包相同的
+    site-packages；两种安装的所有已加载 Pi 文件都必须属于主包所在安装根目录。
+    """
+    installation = Path(harness.__file__).resolve().parent.parent
+    modules = {name: Path(module.__file__).resolve() for name, module in sys.modules.items()
+               if name.split(".")[0] in ("pi_agent", "pi_ai") and getattr(module, "__file__", None)}
+    assert modules, "Pi 运行时尚未加载"
+    for name, path in modules.items():
+        assert path.is_relative_to(installation), f"{name} 错误地加载了外部源码：{path}"
 
 
 class Arguments(BaseModel):
