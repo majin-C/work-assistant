@@ -131,6 +131,14 @@ class Store:
         with self.transaction() as db:
             return self.submit_message(db, sid, body, kind, request_id or uuid.uuid4().hex)
 
+    @staticmethod
+    def queue_head(db, sid):
+        """返回同一 Session 的队首。调用方可以在同一写事务内验证并投递插话。"""
+        return db.execute(
+            "SELECT id,state,epoch FROM turns WHERE sid=? AND state NOT IN ('done','failed') ORDER BY id LIMIT 1",
+            (sid,),
+        ).fetchone()
+
     def submit_message(self, db, sid, body, kind, request_id):
         """在调用方的事务内入队，供聊天 Router 原子地提交整条消息。"""
         if kind not in ("prompt", "steer", "follow_up"):
@@ -145,13 +153,8 @@ class Store:
                 raise ValueError("同一请求 ID 的消息内容发生变化")
             return old["turn"]
         # 插话绑定队首轮次，包括正在等待工具的轮次。队列为空时建立后续轮次。
-        target = None
-        if kind == "steer":
-            target = db.execute(
-                "SELECT id FROM turns WHERE sid=? AND state NOT IN ('done','failed') ORDER BY id LIMIT 1",
-                (sid,),
-            ).fetchone()
-        turn = target[0] if target else self.new_turn(db, sid, body)
+        target = self.queue_head(db, sid) if kind == "steer" else None
+        turn = target["id"] if target else self.new_turn(db, sid, body)
         db.execute(
             "INSERT INTO inbox(sid,request,kind,body,turn,placement) VALUES(?,?,?,?,?,?)",
             (sid, request_id, kind, pack(body), turn, None if target else "@prompt"),

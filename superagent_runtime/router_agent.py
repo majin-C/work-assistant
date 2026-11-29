@@ -11,6 +11,7 @@ INSTRUCTION = """你是 Router 主会话，负责当前聊天的消息研判、�
 每次输入有 trigger_id。先用 orchestrator_eval 或 orchestrator_read 核对消息及同聊天任务。
 input.replies_to 是被引用消息的摘要；用 trigger/<trigger_id>/parent、root、thread 读取原文及话题。
 判断顺序：明确属于已有任务的补充用 orchestrator_route attach；独立工作用 accept；
+input.steer_now 为 true 时，只能向明确属于的现有任务提交 attach；无法确定任务时，请用户引用目标任务消息，不要创建新任务。
 代码编写、工具执行、文件处理、统计分析等业务工作，无论多简单，都必须 accept 或 attach 给 Worker。
 主会话基础工具仅用于路由研判所需的检查，不能代替 Worker 完成用户请求的业务任务。
 闲聊、问候、无需建立任务的问题可用 orchestrator_reply 直接答复，然后 route ignore。
@@ -57,9 +58,12 @@ def run_turn(ctx):
     frozen = ctx.atomic("router.context", ctx.prompt, context)
     result = run_loop(ctx, INSTRUCTION, frozen, toolbox)
     with ctx.lease.write() as db:
-        row = db.execute("SELECT routing_state FROM messages WHERE id=?", (trigger,)).fetchone()
-        if row[0] == "pending":
+        row = db.execute("SELECT routing_state,source,raw FROM messages WHERE id=?", (trigger,)).fetchone()
+        if row["routing_state"] == "pending":
             # 只有一句自然语言而没有提交路由决定时，明确留在核对状态，避免静默丢弃输入。
             db.execute("UPDATE messages SET routing_state='review' WHERE id=?", (trigger,))
             ctx.store.event(db, ctx.session_id, "message.review", {"trigger_id": trigger, "reason": "模型未提交路由决定"})
+            if row["source"] == "feishu" and row["raw"] is not None:
+                # 原消息能收到明确的处理结果，用户可通过引用目标任务重新指定。
+                toolbox.coordinator.router.reply(db, trigger, "这条消息还未安排执行。若要继续已有任务，请引用该任务的消息并说明要求。")
     return {**result, "silent": True, "observed_jobs": sorted(toolbox.builtins.completed_jobs)}

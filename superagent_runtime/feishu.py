@@ -81,12 +81,12 @@ class FeishuGateway:
             if row is None:
                 return False
             try:
-                normalized = self.normalize(db, json.loads(row["raw"]))
+                normalized, steer_now = self.normalize(db, json.loads(row["raw"]))
             except (ValueError, KeyError, TypeError):
                 db.execute("UPDATE messages SET state='failed' WHERE id=?", (row["id"],))
                 logger.warning("飞书消息 %s 格式无效，已保存失败标记", row["message_id"])
                 return True
-            response = self.router.accept_message(db, normalized)
+            response = self.router.accept_message(db, normalized, steer_now=steer_now)
             logger.info("飞书消息 %s 已处理，动作 %s", row["message_id"], response["action"])
             return True
 
@@ -94,8 +94,21 @@ class FeishuGateway:
         """引用归属直接查询原消息的 task_sid，机器人答复与入站消息采用同一方式。"""
         message = event["message"]
         text = json.loads(message["content"])["text"]
+        if not isinstance(text, str):
+            raise ValueError("飞书消息的文本字段必须是字符串")
         mentions = message.get("mentions") or []
-        addressed = any(item["id"].get("open_id") == self.api.bot_id for item in mentions)
+        bot_keys = [item["key"] for item in mentions if item["id"].get("open_id") == self.api.bot_id]
+        # 飞书原始文本使用占位符。用事件里的机器人身份识别真正的 @，并允许它在指令前或后。
+        command = text.lstrip()
+        for key in bot_keys:
+            command = command.removeprefix(key).lstrip()
+        steer_now = bool(bot_keys) and command.startswith("/立即")
+        if steer_now:
+            text = command.removeprefix("/立即").lstrip()
+            for key in bot_keys:
+                text = text.removeprefix(key).lstrip()
+            # 单独输入命令仍走正常回执通道，由 Router 告知用户缺少补充内容。
+            text = text or "/立即"
         for item in mentions:
             text = text.replace(item["key"], "@" + item["name"])
         chat_type = "direct" if message["chat_type"] == "p2p" else "group"
@@ -110,8 +123,8 @@ class FeishuGateway:
             source="feishu", at=datetime.fromtimestamp(int(message["create_time"]) / 1000, timezone.utc),
             meta={"parentId": message.get("parent_id"), "rootId": message.get("root_id"),
                   "threadId": message.get("thread_id")},
-            mentions_agent=addressed, reply_to_task_id=parent["task_sid"] if parent else None,
-        ).model_dump(mode="json")
+            mentions_agent=bool(bot_keys), reply_to_task_id=parent["task_sid"] if parent else None,
+        ).model_dump(mode="json"), steer_now
 
     def deliver_one(self):
         """出站消息同时是投递队列。确认后补齐平台消息 ID，原文立即可供后续引用。"""
@@ -128,9 +141,9 @@ class FeishuGateway:
                   AND NOT EXISTS(SELECT 1 FROM messages d WHERE d.event_id=e.id)
                 UNION ALL
                 SELECT e.id,e.kind,e.body,m.id FROM events e JOIN messages m
-                  ON m.sid=e.sid AND m.message_id=json_extract(e.body,'$.message_id')
+                  ON m.id=json_extract(e.body,'$.trigger_id')
                 WHERE m.source='feishu' AND m.direction='in' AND m.raw IS NOT NULL
-                  AND e.kind='message.reply'
+                  AND e.kind IN ('message.reply','message.steer_missed')
                   AND NOT EXISTS(SELECT 1 FROM messages d WHERE d.event_id=e.id)
                 ORDER BY event_id LIMIT 1
             """).fetchone()
@@ -139,6 +152,8 @@ class FeishuGateway:
                 data = json.loads(event["body"])
                 if event["kind"] == "message.reply":
                     text = data["text"]
+                elif event["kind"] == "message.steer_missed":
+                    text = "当前轮已结束，这条 /立即 插话未执行。若要继续该任务，请去掉 /立即 后重发。"
                 elif event["kind"] == "task.succeeded":
                     text = data["result"]["reply"]
                 else:

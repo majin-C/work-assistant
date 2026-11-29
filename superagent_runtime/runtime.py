@@ -289,13 +289,18 @@ def finish_turn(ctx, value, error=None):
             db, ctx.session_id, ctx.id, "task.failed" if error else "task.handed_back" if transferred else "task.succeeded",
             **({"error": error} if error else {"result": value}),
         )
-        # 最后一次模型调用之后收到的插话仍须得到答复，为其建立后续轮次。
+        # 最后一次模型调用之后收到的普通插话进入后续轮次。飞书 /立即 专指原轮，错过时报告未执行。
         late = db.execute(
             "SELECT seq,body FROM inbox WHERE turn=? AND placement IS NULL ORDER BY seq",
             (ctx.id,),
         ).fetchall()
         for msg in late:
-            new = ctx.store.new_turn(db, ctx.session_id, json.loads(msg["body"]))
+            body = json.loads(msg["body"])
+            if isinstance(body, dict) and body.get("steer_now"):
+                db.execute("UPDATE inbox SET placement='@missed' WHERE seq=?", (msg["seq"],))
+                ctx.store.task_event(db, ctx.session_id, ctx.id, "message.steer_missed", trigger_id=body["trigger_id"])
+                continue
+            new = ctx.store.new_turn(db, ctx.session_id, body)
             db.execute(
                 "UPDATE inbox SET turn=?,placement='@prompt' WHERE seq=?",
                 (new, msg["seq"]),

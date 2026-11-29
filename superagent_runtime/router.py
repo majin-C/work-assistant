@@ -20,7 +20,7 @@ class Router:
         with self.store.transaction() as db:
             return self.accept_message(db, message)
 
-    def accept_message(self, db, message):
+    def accept_message(self, db, message, *, steer_now=False):
         """同一事务接收消息。引用直接交给原任务，待研判消息进入 Router 自己的队列。"""
         # HTTP 和平台适配器共用规范化规则，省略可选字段和显式默认值可安全重投。
         message = Message.model_validate(message).model_dump(mode="json")
@@ -50,6 +50,9 @@ class Router:
         trigger = previous["id"] if previous else uuid.uuid4().hex
         body = {"trigger_id": trigger, "message": message_view(message, at),
                 "group_history": history, "segments": message.get("segments")}
+        if steer_now:
+            # 指令由飞书网关识别并保留在持久路由输入里，模型只判断它属于哪个任务。
+            body["steer_now"] = True
         reference = reply_context(db, chat_sid, message, trigger)
         if reference:
             body["replies_to"] = reference
@@ -59,9 +62,13 @@ class Router:
                        (trigger, message["source"], chat_type, chat_id, message["message_id"]))
         db.execute("""UPDATE messages SET sid=?,payload=?,at=?,body=?,routing_state=?,state='done'
                       WHERE id=?""", (chat_sid, pack(message), at, pack(body), "pending" if active else "observed", trigger))
-        if target:
-            self.assign(db, trigger, target)
-            response = {"action": "replied", "task_id": target, "trigger_id": trigger}
+        if steer_now and message["text"] == "/立即":
+            self.reject(db, trigger, "未插话。请在 /立即 后写上要补充的内容。")
+            response = {"action": "rejected", "trigger_id": trigger}
+        elif target:
+            decision = self.assign(db, trigger, target)
+            response = ({"action": "rejected", "trigger_id": trigger} if "refused" in decision else
+                        {"action": "replied", "task_id": target, "trigger_id": trigger})
         elif active:
             turn = self.enqueue(db, trigger)
             response = {"action": "routing", "trigger_id": trigger, "routing_turn": turn}
@@ -97,24 +104,58 @@ class Router:
             return {"ticket_id": row["task_sid"], "reused": True}
         if row["routing_state"] != "pending":
             raise ValueError("该消息当前不等待路由")
+        body = json.loads(row["body"])
+        steer_now = body.get("steer_now", False)
+        feishu = row["source"] == "feishu" and row["raw"] is not None
+        delivery = "steer"
         if task_sid:
-            task = db.execute("SELECT id,state FROM sessions WHERE id=? AND parent=?", (task_sid, row["sid"])).fetchone()
-            if task is None or task["state"] == "stopped":
+            task = db.execute("SELECT state,title FROM sessions WHERE id=? AND parent=?", (task_sid, row["sid"])).fetchone()
+            if task is None:
+                raise ValueError("目标任务不属于当前聊天")
+            if task["state"] == "stopped":
+                if feishu:
+                    return self.reject(db, trigger, f"任务「{task['title']}」已停止，这条消息未安排执行。")
                 raise ValueError("目标任务不属于当前聊天或已停止")
             if task_sid in json.loads(row["excluded"]):
                 raise ValueError("该任务已退回此消息，请选择其他目标")
+            title = task["title"]
+            if steer_now:
+                # 检查和提交共用 SQLite 写事务。仅检查目标 Session 的队首，从未开始的轮次不能接 /立即。
+                head = self.store.queue_head(db, task_sid)
+                if head is None or not head["epoch"] or head["state"] not in ("ready", "running", "waiting"):
+                    return self.reject(db, trigger, f"任务「{title}」当前没有可插话的执行轮次。若要排队，请去掉 /立即 后重发。")
+            elif feishu:
+                delivery = "follow_up"
         else:
+            if steer_now:
+                return self.reject(db, trigger, "未插话。请引用要补充的任务消息，再发送 @机器人 /立即 加上补充内容。")
             task_sid = uuid.uuid4().hex
             self.store.new_session(db, task_sid, row["sid"])
-            original = json.loads(row["body"])["message"]["text"]
-            db.execute("UPDATE sessions SET title=?,scope=? WHERE id=?", (title or original[:160], scope or original, task_sid))
-        body = json.loads(row["body"])
+            original = body["message"]["text"]
+            title = title or original[:160]
+            db.execute("UPDATE sessions SET title=?,scope=? WHERE id=?", (title, scope or original, task_sid))
+            delivery = "prompt" if feishu else "steer"
         # 每次重分配用新的收件箱请求键，保留原 trigger_id 以关联整条纠错路径。
         request = trigger + "/" + str(len(json.loads(row["excluded"])))
-        turn = self.store.submit_message(db, task_sid, body, "steer", request)
+        turn = self.store.submit_message(db, task_sid, body, delivery, request)
         decision = {"ticket_id": task_sid, "turn_id": turn, "trigger_id": trigger}
         db.execute("UPDATE messages SET routing_state='assigned',task_sid=?,decision=? WHERE id=?", (task_sid, pack(decision), trigger))
         self.store.event(db, row["sid"], "message.routed", decision)
+        if feishu:
+            # 回执与实际投递一起提交，插话入箱只表示已送到当前轮，Worker 到模型边界才会处理。
+            text = {
+                "prompt": f"已新建任务「{title}」，正在排队。",
+                "follow_up": f"已排到任务「{title}」队尾，前面的请求完成后会处理这条。",
+                "steer": f"已将插话送到任务「{title}」的当前轮次，等待下一次模型调用处理。",
+            }[delivery]
+            self.reply(db, trigger, text)
+        return decision
+
+    def reject(self, db, trigger, text):
+        """记录未安排执行的结果，并在同一事务内登记给原消息的回复。"""
+        decision = {"refused": text}
+        db.execute("UPDATE messages SET routing_state='ignored',decision=? WHERE id=?", (pack(decision), trigger))
+        self.reply(db, trigger, text)
         return decision
 
     def handback(self, db, task_sid, trigger, reason):
@@ -122,6 +163,10 @@ class Router:
         row = db.execute("SELECT * FROM messages WHERE id=? AND task_sid=?", (trigger, task_sid)).fetchone()
         if row is None or row["routing_state"] != "assigned":
             raise ValueError("这条消息当前不由该任务处理")
+        if json.loads(row["body"]).get("steer_now"):
+            # /立即 绑定已选中的 Session。归属核对拒绝后就地回复，避免重新投到另一个任务。
+            self.reject(db, trigger, "这条 /立即 插话超出该任务的范围，未执行。请引用对应的任务消息后重发。")
+            return {"trigger_id": trigger, "rejected": True}
         first = db.execute("SELECT prompt FROM turns WHERE sid=? ORDER BY id LIMIT 1", (task_sid,)).fetchone()
         if first and json.loads(first[0]).get("trigger_id") == trigger:
             raise ValueError("任务的原始请求由自身处理，退回只用于后续输入")

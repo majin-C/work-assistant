@@ -6,8 +6,10 @@ import sqlite3
 import pytest
 
 from superagent_runtime import Store, chat_agent, llm, router_agent, run_worker
+from superagent_runtime.agent_tools import Toolbox
 from superagent_runtime.feishu import FeishuGateway
 from superagent_runtime.router import Router
+from superagent_runtime.runtime import Lease, Turn, finish_turn
 
 
 def assign_pending(store):
@@ -35,13 +37,13 @@ class API:
         return self.receipts[request_id]
 
 
-def event(message_id, *, chat="oc_group", kind="group", parent=None, mentioned=None):
+def event(message_id, *, chat="oc_group", kind="group", parent=None, mentioned=None, text="@_user_1 你好"):
     return {
         "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_human"}},
         "message": {
             "message_id": message_id, "chat_id": chat, "chat_type": kind,
             "create_time": "1795708800000",
-            "message_type": "text", "content": json.dumps({"text": "@_user_1 你好"}),
+            "message_type": "text", "content": json.dumps({"text": text}),
             "parent_id": parent, "mentions": [
                 {"key": "@_user_1", "name": "SuperAgent", "id": {"open_id": mentioned}}
             ] if mentioned else [],
@@ -71,15 +73,15 @@ def test_feishu_plain_messages_mentions_and_reply_mapping(tmp_path):
         return {"reply": "你好"}
 
     assert run_worker(store, agent, once=True)
-    assert gateway.deliver_one() and not gateway.deliver_one()
-    assert api.calls[0][:2] == ("trigger", "你好")
-    gateway.receive(event("reply", parent="om_sent"))
+    assert gateway.deliver_one() and gateway.deliver_one() and not gateway.deliver_one()
+    assert [call[:2] for call in api.calls] == [("trigger", "已新建任务「test」，正在排队。"), ("trigger", "你好")]
+    gateway.receive(event("reply", parent="om_sent_1"))
     assert gateway.route_one()
     with store.connection() as db:
         assert db.execute("SELECT task_sid FROM messages WHERE source='feishu' AND state='done' AND task_sid IS NOT NULL AND message_id='reply'").fetchone()[0] == task
         assert db.execute("SELECT count(*) FROM turns WHERE sid=?", (task,)).fetchone()[0] == 2
     # 引用另一个群的答复不会把当前群消息放进原任务。
-    gateway.receive(event("foreign", chat="oc_other", parent="om_sent"))
+    gateway.receive(event("foreign", chat="oc_other", parent="om_sent_1"))
     assert gateway.route_one()
     with store.connection() as db:
         assert not db.execute("SELECT 1 FROM messages WHERE source='feishu' AND state='done' AND task_sid IS NOT NULL AND message_id='foreign'").fetchone()
@@ -132,16 +134,16 @@ def test_feishu_keeps_native_references_and_quotes_sent_bot_message(tmp_path):
     assign_pending(store)
     # 收件回调忽略机器人自身事件，已发送回复由交付事务保存，引用时仍能取到原文。
     assert run_worker(store, lambda ctx: {"reply": "统计结果是三行"}, once=True)
-    assert gateway.deliver_one() and not gateway.deliver_one()
-    gateway.receive(event("follow", parent="om_sent"))
+    assert gateway.deliver_one() and gateway.deliver_one() and not gateway.deliver_one()
+    gateway.receive(event("follow", parent="om_sent_1"))
     assert gateway.route_one()
     with store.connection() as db:
-        bot = json.loads(db.execute("SELECT payload FROM messages WHERE message_id='om_sent'").fetchone()[0])
+        bot = json.loads(db.execute("SELECT payload FROM messages WHERE message_id='om_sent_1'").fetchone()[0])
         follow = json.loads(db.execute("SELECT body FROM messages WHERE message_id='follow'").fetchone()[0])
-        assert db.execute("SELECT count(*) FROM messages WHERE message_id='om_sent'").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM messages WHERE message_id='om_sent_1'").fetchone()[0] == 1
     assert bot["sender_id"] == gateway.api.bot_id and bot["meta"]["parentId"] == "question"
     assert bot["meta"]["rootId"] == "root" and bot["meta"]["threadId"] == "topic"
-    assert follow["message"]["meta"]["parentId"] == "om_sent"
+    assert follow["message"]["meta"]["parentId"] == "om_sent_1"
     assert follow["replies_to"]["preview"] == "统计结果是三行"
 
 
@@ -169,7 +171,6 @@ def test_feishu_delivery_reuses_uuid_after_failure_and_lost_ack(tmp_path):
     gateway.receive(event("1", kind="p2p"))
     assert gateway.route_one()
     assign_pending(store)
-    run_worker(store, lambda ctx: {"reply": "结果"}, once=True)
     api.fail = True
     assert not gateway.deliver_one()
     assert not gateway.deliver_one()  # 退避时间内不向飞书再次发送。
@@ -179,11 +180,15 @@ def test_feishu_delivery_reuses_uuid_after_failure_and_lost_ack(tmp_path):
         db.execute("UPDATE messages SET state='running',until=0 WHERE direction='out'")
     api.fail = False
     assert FeishuGateway(Store(store.path), api).deliver_one()
-    assert api.calls == [("1", "结果", original["id"])] * 2
+    assert api.calls == [("1", "已新建任务「test」，正在排队。", original["id"])] * 2
     with store.connection() as db:
         row = db.execute("SELECT state,epoch FROM messages WHERE direction='out'").fetchone()
         assert tuple(row) == ("done", 2)
     assert not gateway.deliver_one()
+    # 回复回执成功后，原任务仍会单独投递最终结果。
+    assert run_worker(store, lambda ctx: {"reply": "结果"}, once=True)
+    assert gateway.deliver_one() and not gateway.deliver_one()
+    assert api.calls[-1][:2] == ("1", "结果")
 
 
 def test_bad_feishu_message_does_not_block_next_message(tmp_path):
@@ -224,6 +229,7 @@ def test_worker_attention_passes_through_router_and_is_delivered_once(tmp_path, 
     gateway.receive(event("needs-input", kind="p2p"))
     assert gateway.route_one()
     assign_pending(store)
+    assert gateway.deliver_one()
 
     def model(messages, **options):
         if messages[-1]["role"] == "tool":
@@ -241,7 +247,7 @@ def test_worker_attention_passes_through_router_and_is_delivered_once(tmp_path, 
     assert not gateway.deliver_one()
     assert run_worker(store, router_agent.run_turn, queue="router", once=True)
     assert gateway.deliver_one() and not gateway.deliver_one()
-    assert api.calls[0][:2] == ("needs-input", "请提供需要分析的文件。")
+    assert api.calls[-1][:2] == ("needs-input", "请提供需要分析的文件。")
     with store.connection() as db:
         assert db.execute("SELECT state FROM sessions WHERE role='worker' AND parent IS NOT NULL").fetchone()[0] == "blocked"
 
@@ -255,8 +261,11 @@ def test_feishu_wrong_quote_reassigned_then_bot_reply_points_to_final_worker(tmp
         gateway.receive(event(mid, kind="p2p"))
     assert gateway.route_one() and gateway.route_one()
     assign_pending(store)
+    assert gateway.deliver_one() and gateway.deliver_one()
+    api.calls.clear()
     with store.connection() as db:
-        targets = dict(db.execute("SELECT message_id,task_sid FROM messages WHERE source='feishu' AND state='done' AND task_sid IS NOT NULL"))
+        targets = dict(db.execute("""SELECT message_id,task_sid FROM messages WHERE source='feishu'
+                                  AND direction='in' AND state='done' AND task_sid IS NOT NULL"""))
     assert targets["A"] != targets["B"]
     for _ in targets:
         assert run_worker(store, lambda ctx: {"silent": True}, once=True)
@@ -264,6 +273,7 @@ def test_feishu_wrong_quote_reassigned_then_bot_reply_points_to_final_worker(tmp
     wrong["message"]["content"] = json.dumps({"text": "实际想继续任务 B"})
     gateway.receive(wrong)
     assert gateway.route_one()
+    assert gateway.deliver_one()
 
     def model(messages, **options):
         if options.get("schema"):
@@ -285,14 +295,19 @@ def test_feishu_wrong_quote_reassigned_then_bot_reply_points_to_final_worker(tmp
     reopened = FeishuGateway(Store(store.path), api)
     reopened.receive(wrong)
     assert not reopened.route_one()
-    assert reopened.deliver_one() and not reopened.deliver_one()
-    assert [call[:2] for call in api.calls] == [("wrong", "已处理 B 的补充事项")]
-    reopened.receive(event("continued", kind="p2p", parent="om_sent"))
+    assert reopened.deliver_one() and reopened.deliver_one() and not reopened.deliver_one()
+    assert [call[:2] for call in api.calls] == [
+        ("wrong", "已排到任务「test」队尾，前面的请求完成后会处理这条。"),
+        ("wrong", "已排到任务「test」队尾，前面的请求完成后会处理这条。"),
+        ("wrong", "已处理 B 的补充事项"),
+    ]
+    sent_result = api.receipts[api.calls[-1][2]]
+    reopened.receive(event("continued", kind="p2p", parent=sent_result))
     assert reopened.route_one()
     with store.connection() as db:
         links = dict(db.execute("SELECT message_id,task_sid FROM messages WHERE source='feishu' AND state='done' AND task_sid IS NOT NULL"))
         assert links["A"] == targets["A"]
-        assert links["wrong"] == links["om_sent"] == links["continued"] == targets["B"]
+        assert links["wrong"] == links[sent_result] == links["continued"] == targets["B"]
         row = db.execute("SELECT excluded FROM messages WHERE message_id='wrong'").fetchone()
         assert json.loads(row[0]) == [targets["A"]]
 
@@ -326,7 +341,7 @@ def test_same_message_id_in_other_http_chat_never_delivered_to_feishu(tmp_path, 
     assert gateway.route_one()
     assign_pending(store)
     assert run_worker(store, lambda ctx: {"reply": "飞书的回复"}, once=True)
-    assert gateway.deliver_one()
+    assert gateway.deliver_one() and gateway.deliver_one()
 
     # message_id 的唯一性只在一个聊天内成立。另一个 HTTP 聊天可以合法使用同一 ID。
     router = Router(store)
@@ -339,12 +354,12 @@ def test_same_message_id_in_other_http_chat_never_delivered_to_feishu(tmp_path, 
         with store.transaction() as db:
             router.reply(db, local["trigger_id"], "仅本地可见")
     assert not gateway.deliver_one()
-    assert [call[:2] for call in api.calls] == [("duplicate", "飞书的回复")]
+    assert [call[:2] for call in api.calls] == [("duplicate", "已新建任务「test」，正在排队。"), ("duplicate", "飞书的回复")]
     with store.connection() as db:
         # 后续引用必须仍然指向飞书任务，独立验证同步映射未被同 ID 的本地任务覆盖。
         sid = router.conversation("direct", "feishu-room")
-        target = db.execute("SELECT task_sid FROM messages WHERE sid=?", (sid,)).fetchone()[0]
-        assert db.execute("SELECT task_sid FROM messages WHERE source='feishu' AND state='done' AND task_sid IS NOT NULL AND message_id='duplicate'").fetchone()[0] == target
+        target = db.execute("SELECT task_sid FROM messages WHERE sid=? AND message_id='duplicate'", (sid,)).fetchone()[0]
+        assert db.execute("SELECT task_sid FROM messages WHERE source='feishu' AND message_id='om_sent_1'").fetchone()[0] == target
 
 
 def test_ignored_handback_does_not_reuse_previous_link_on_later_quote(tmp_path):
@@ -381,3 +396,76 @@ def test_ignored_handback_does_not_reuse_previous_link_on_later_quote(tmp_path):
         states = dict(db.execute("SELECT message_id,routing_state FROM messages"))
         assert states == {"original": "assigned", "misquoted": "ignored", "later": "pending"}
         assert not db.execute("SELECT 1 FROM messages WHERE source='feishu' AND state='done' AND task_sid IS NOT NULL AND message_id='misquoted'").fetchone()
+
+
+@pytest.mark.parametrize("command", ["@_user_1 /立即 补充要求", "/立即 @_user_1 补充要求"])
+def test_feishu_immediate_and_normal_follow_up_stay_in_the_target_session(tmp_path, monkeypatch, command):
+    store = Store(tmp_path / "db")
+    api = API()
+    gateway = FeishuGateway(store, api)
+    for name in ("A", "B"):
+        gateway.receive(event(name, mentioned=api.bot_id))
+        assert gateway.route_one()
+    assign_pending(store)
+    assert gateway.deliver_one() and gateway.deliver_one()
+    first = store.claim("turns", 60)
+    second = store.claim("turns", 60)
+    current = Turn(Lease(store, "turns", first, 60))
+    assert first["sid"] != second["sid"]
+
+    # A、B 同时运行。普通跟进排在 A 后面，/立即 只进入 A 的当前轮，两者都不会改动 B。
+    follow_up = event("queued", parent="A", mentioned=api.bot_id, text="@_user_1 完成后再跑一项检查")
+    immediate = event("steer", parent="A", mentioned=api.bot_id, text=command)
+    for incoming in (follow_up, immediate, immediate):
+        gateway.receive(incoming)
+    assert gateway.route_one() and gateway.route_one() and not gateway.route_one()
+    assert gateway.deliver_one() and gateway.deliver_one() and not gateway.deliver_one()
+    assert [call[:2] for call in api.calls[-2:]] == [
+        ("queued", "已排到任务「test」队尾，前面的请求完成后会处理这条。"),
+        ("steer", "已将插话送到任务「test」的当前轮次，等待下一次模型调用处理。"),
+    ]
+    with store.connection() as db:
+        assert dict(db.execute("SELECT * FROM turns WHERE id=?", (second["id"],)).fetchone()) == second
+        assert db.execute("SELECT count(*) FROM inbox WHERE sid=?", (second["sid"],)).fetchone()[0] == 1
+        queued = db.execute("SELECT turn FROM inbox WHERE sid=? AND kind='follow_up'", (first["sid"],)).fetchone()[0]
+        assert queued > first["id"]
+    steers = current.model("model", lambda messages: messages)
+    assert [item["message"]["text"] for item in steers] == ["补充要求"]
+
+    # 即使 Worker 发现插话内容属于另一项任务，也拒绝本次投递，保持两个 Session 的归属边界。
+    gateway.receive(event("wrong", parent="A", mentioned=api.bot_id, text="/立即 @_user_1 改做任务 B"))
+    assert gateway.route_one() and gateway.deliver_one()
+    toolbox = Toolbox(current, "worker")
+    monkeypatch.setattr(toolbox, "belongs", lambda key, body: False)
+    assert current.model("scope", lambda messages: toolbox.filter_steers(1, messages)) == []
+    assert gateway.deliver_one() and not gateway.deliver_one()
+    assert api.calls[-1][:2] == ("wrong", "这条 /立即 插话超出该任务的范围，未执行。请引用对应的任务消息后重发。")
+    with store.connection() as db:
+        row = db.execute("SELECT routing_state,task_sid,router_turn FROM messages WHERE message_id='wrong'").fetchone()
+        assert tuple(row) == ("ignored", first["sid"], None)
+    assert store.claim("turns", 60) is None
+    finish_turn(current, {"silent": True})
+    assert store.claim("turns", 60)["id"] == queued
+
+
+def test_feishu_immediate_without_usable_boundary_reports_nonexecution(tmp_path):
+    store = Store(tmp_path / "db")
+    api = API()
+    gateway = FeishuGateway(store, api)
+    gateway.receive(event("original", mentioned=api.bot_id))
+    assert gateway.route_one()
+    assign_pending(store)
+    assert gateway.deliver_one()
+
+    # 首轮还没开始时拒绝插话。首轮最后一个模型边界之后收到的插话也不会转成普通排队。
+    gateway.receive(event("early", parent="original", mentioned=api.bot_id, text="@_user_1 /立即 补充"))
+    assert gateway.route_one() and gateway.deliver_one()
+    assert api.calls[-1][:2] == ("early", "任务「test」当前没有可插话的执行轮次。若要排队，请去掉 /立即 后重发。")
+    current = Turn(Lease(store, "turns", store.claim("turns", 60), 60))
+    assert current.model("last", lambda messages: messages) == []
+    gateway.receive(event("late", parent="original", mentioned=api.bot_id, text="@_user_1 /立即 补充"))
+    assert gateway.route_one() and gateway.deliver_one()
+    finish_turn(current, {"silent": True})
+    assert gateway.deliver_one() and not gateway.deliver_one()
+    assert api.calls[-1][:2] == ("late", "当前轮已结束，这条 /立即 插话未执行。若要继续该任务，请去掉 /立即 后重发。")
+    assert store.claim("turns", 60) is None

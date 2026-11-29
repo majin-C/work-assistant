@@ -62,7 +62,8 @@ class Toolbox:
             else:
                 result = self.execute(f"handback.steer.{index}.{number}", "orchestrator_trigger_handback",
                                       json.dumps({"trigger_id": body["trigger_id"], "reason": "后续消息超出当前任务原始范围"}))
-                if not result.get("queued"):
+                # 普通消息可退回 Router。已绑定任务的 /立即 消息超出范围时已在原聊天里登记拒绝回执。
+                if not result.get("queued") and not result.get("rejected"):
                     raise RuntimeError("后续消息退回失败，需要核对路由状态")
         return accepted
 
