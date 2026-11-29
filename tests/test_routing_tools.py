@@ -55,9 +55,9 @@ def test_rule_and_model_route_use_separate_queues(tmp_path, monkeypatch):
     monkeypatch.setattr(llm, "request", model)
     assert run_worker(store, router_agent.run_turn, queue="router", once=True)
     with store.connection() as db:
-        routed = dict(db.execute("SELECT * FROM routing_inputs").fetchone())
-        assert routed["state"] == "assigned"
-        assert db.execute("SELECT count(*) FROM task_details").fetchone()[0] == 1
+        routed = dict(db.execute("SELECT * FROM messages").fetchone())
+        assert routed["routing_state"] == "assigned"
+        assert db.execute("SELECT count(*) FROM sessions WHERE role='worker' AND parent IS NOT NULL").fetchone()[0] == 1
     assert run_worker(store, lambda ctx: {"reply": "完成"}, once=True)
     quote = router.accept(message("quote", "补充一项回归测试", reply_to_task_id=routed["task_sid"]))
     assert quote["action"] == "replied"
@@ -98,13 +98,13 @@ def test_misrouted_follow_up_returns_and_reassigns_once(tmp_path, monkeypatch):
     monkeypatch.setattr(llm, "request", model)
     assert run_worker(store, chat_agent.run_turn, once=True)
     with store.connection() as db:
-        row = db.execute("SELECT * FROM routing_inputs WHERE id=?", (accepted["trigger_id"],)).fetchone()
-        assert row["state"] == "pending" and json.loads(row["excluded"]) == [first]
+        row = db.execute("SELECT * FROM messages WHERE id=?", (accepted["trigger_id"],)).fetchone()
+        assert row["routing_state"] == "pending" and json.loads(row["excluded"]) == [first]
     assert run_worker(store, router_agent.run_turn, queue="router", once=True)
     assert run_worker(store, chat_agent.run_turn, once=True)
     with store.connection() as db:
-        row = db.execute("SELECT * FROM routing_inputs WHERE id=?", (accepted["trigger_id"],)).fetchone()
-        assert row["state"] == "assigned" and row["task_sid"] == second
+        row = db.execute("SELECT * FROM messages WHERE id=?", (accepted["trigger_id"],)).fetchone()
+        assert row["routing_state"] == "assigned" and row["task_sid"] == second
         ends = [json.loads(r[0]) for r in db.execute("SELECT body FROM events WHERE kind='task.succeeded'")]
         wrong = db.execute("SELECT id FROM turns WHERE sid=? ORDER BY id DESC LIMIT 1", (first,)).fetchone()[0]
         assert all(item["turn_id"] != wrong for item in ends)
@@ -146,7 +146,7 @@ def test_route_tool_replay_keeps_one_task_and_fences_old_writer(tmp_path):
     recovered = Turn(Lease(store, "turns", store.claim("turns", 20, queue="router"), 20))
     assert Toolbox(recovered, "router").execute("route", "orchestrator_route", arguments) == first
     with store.connection() as db:
-        assert db.execute("SELECT count(*) FROM task_details").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM sessions WHERE role='worker' AND parent IS NOT NULL").fetchone()[0] == 1
     with pytest.raises(LostLease):
         Toolbox(old, "router").execute("late", "orchestrator_read", '{"resource":"tickets"}')
 
@@ -160,7 +160,7 @@ def test_coordination_cannot_promote_observed_or_steal_assigned_input(tmp_path):
     ctx = Turn(Lease(store, "turns", store.claim("turns", 20, queue="router"), 20))
     box = Toolbox(ctx, "router")
     with store.connection() as db:
-        ambient = db.execute("SELECT id FROM routing_inputs WHERE state='observed'").fetchone()[0]
+        ambient = db.execute("SELECT id FROM messages WHERE routing_state='observed'").fetchone()[0]
     refused = box.execute("requeue", "orchestrator_trigger_requeue", json.dumps({"trigger_id": ambient}))
     assert "error" in refused
     assigned = box.execute("route", "orchestrator_route", json.dumps({"decisions": [{
@@ -172,8 +172,8 @@ def test_coordination_cannot_promote_observed_or_steal_assigned_input(tmp_path):
     }))
     assert "error" in refused
     with store.connection() as db:
-        assert db.execute("SELECT state FROM routing_inputs WHERE id=?", (ambient,)).fetchone()[0] == "observed"
-        assert db.execute("SELECT state FROM routing_inputs WHERE id=?", (active["trigger_id"],)).fetchone()[0] == "assigned"
+        assert db.execute("SELECT routing_state FROM messages WHERE id=?", (ambient,)).fetchone()[0] == "observed"
+        assert db.execute("SELECT routing_state FROM messages WHERE id=?", (active["trigger_id"],)).fetchone()[0] == "assigned"
 
 
 def test_unrelated_steer_is_returned_while_original_tool_result_continues(tmp_path, monkeypatch):
@@ -198,8 +198,8 @@ def test_unrelated_steer_is_returned_while_original_tool_result_continues(tmp_pa
     assert run_worker(store, chat_agent.run_turn, once=True)
     assert "露营" not in json.dumps(seen[0], ensure_ascii=False)
     with store.connection() as db:
-        moved = db.execute("SELECT state,excluded FROM routing_inputs WHERE id=?", (wrong["trigger_id"],)).fetchone()
-        assert moved["state"] == "pending" and json.loads(moved["excluded"]) == [target]
+        moved = db.execute("SELECT routing_state,excluded FROM messages WHERE id=?", (wrong["trigger_id"],)).fetchone()
+        assert moved["routing_state"] == "pending" and json.loads(moved["excluded"]) == [target]
         completed = db.execute("SELECT output FROM turns WHERE sid=? ORDER BY id", (target,)).fetchall()
         assert len(completed) == 1 and json.loads(completed[0][0])["reply"] == "统计完成，共 1 行"
 
@@ -224,7 +224,7 @@ def test_background_review_preserves_start_turn_and_can_be_resolved(tmp_path):
     store.resolve(claimed["turn"], "background", {"stdout": "已核对"})
     with store.connection() as db:
         assert db.execute("SELECT state FROM jobs WHERE id=?", (ids[0],)).fetchone()[0] == "done"
-        assert json.loads(db.execute("SELECT result FROM job_outputs WHERE job_id=?", (ids[0],)).fetchone()[0])["stdout"] == "已核对"
+        assert json.loads(db.execute("SELECT result FROM jobs WHERE id=?", (ids[0],)).fetchone()[0])["stdout"] == "已核对"
         assert db.execute("SELECT count(*) FROM turns WHERE sid=?", (sid,)).fetchone()[0] == 3
     with pytest.raises(ValueError):
         store.resolve(claimed["turn"], "background", {})
@@ -252,7 +252,7 @@ def test_retry_cannot_bypass_uncertain_background_result_or_stopped_task(tmp_pat
     assert "error" in result and "核对" in result["error"]
     with store.transaction() as db:
         db.execute("UPDATE jobs SET state='failed'")
-        db.execute("UPDATE task_details SET state='stopped' WHERE sid=?", (target,))
+        db.execute("UPDATE sessions SET state='stopped' WHERE id=?", (target,))
     result = box.execute("note", "orchestrator_ticket_note", json.dumps({"ticket_id": target, "text": "附加工作"}))
     assert "error" in result and "停止" in result["error"]
     with store.connection() as db:
@@ -269,7 +269,7 @@ def test_router_consumes_already_observed_job_notification_silently(tmp_path, mo
     box = Toolbox(ctx, "router")
     assert box.execute("output", "job_output", json.dumps({"job_id": job_id}))["state"] == "done"
     with store.transaction() as db:
-        db.execute("UPDATE routing_inputs SET state='ignored' WHERE id=?", (received["trigger_id"],))
+        db.execute("UPDATE messages SET routing_state='ignored' WHERE id=?", (received["trigger_id"],))
     finish_turn(ctx, {"silent": True, "observed_jobs": sorted(box.builtins.completed_jobs)})
 
     def unexpected(*args, **kwargs):
@@ -356,8 +356,8 @@ def test_actual_model_hands_back_and_router_reassigns(tmp_path):
     assert run_worker(store, chat_agent.run_turn, once=True)
     assert run_worker(store, router_agent.run_turn, queue="router", once=True)
     with store.connection() as db:
-        row = db.execute("SELECT * FROM routing_inputs WHERE id=?", (received["trigger_id"],)).fetchone()
-        assert row["state"] == "assigned" and row["task_sid"] == second
+        row = db.execute("SELECT * FROM messages WHERE id=?", (received["trigger_id"],)).fetchone()
+        assert row["routing_state"] == "assigned" and row["task_sid"] == second
         assert json.loads(row["excluded"]) == [first]
     assert run_worker(store, chat_agent.run_turn, once=True)
     with store.connection() as db:

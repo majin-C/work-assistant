@@ -11,6 +11,8 @@ dependencies = [
     "fastapi>=0.115,<1",
     "lark-oapi>=1.6,<2",
     "openai>=1.109,<3",
+    "pi-agent==0.53.0",
+    "pi-ai==0.53.0",
     "pillow>=11,<13",
     "pydantic>=2,<3",
     "python-dotenv>=1,<2",
@@ -31,3 +33,8 @@ include = ["superagent_runtime*"]
 
 [tool.setuptools.package-data]
 superagent_runtime = ["sandbox/Dockerfile", "sandbox/*.py", "skills/*/SKILL.md"]
+
+# 使用同级目录中的 Python Pi 源码，避免安装同名的其他发行包。
+[tool.uv.sources]
+pi-agent = { path = "../pi-mono-python-main/packages/agent", editable = true }
+pi-ai = { path = "../pi-mono-python-main/packages/ai", editable = true }

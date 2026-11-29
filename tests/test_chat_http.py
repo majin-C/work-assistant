@@ -46,8 +46,8 @@ def test_concurrent_http_redelivery_is_scoped_to_one_conversation(tmp_path):
     assert direct[-1]["data"]["ticket_id"] == task
     assert [e["kind"] for e in group] == ["message.accepted"]
     with store.connection() as db:
-        assert db.execute("SELECT count(*) FROM turns t WHERE NOT EXISTS(SELECT 1 FROM router_sessions r WHERE r.sid=t.sid)").fetchone()[0] == 1
-        assert db.execute("SELECT count(*) FROM chat_messages").fetchone()[0] == 2
+        assert db.execute("SELECT count(*) FROM turns t WHERE EXISTS(SELECT 1 FROM sessions s WHERE s.id=t.sid AND s.role='worker')").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == 2
 
 
 def test_http_input_limits_and_invalid_sse_cursors(tmp_path):

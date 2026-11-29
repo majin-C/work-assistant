@@ -3,7 +3,7 @@
 import json
 
 from .agent_tools import Toolbox
-from .llm import run_loop
+from .pi_harness import run_loop
 from .messages import message_view
 
 
@@ -43,11 +43,11 @@ def run_turn(ctx):
 
     def context(db):
         row = toolbox.coordinator.trigger(db, trigger)
-        return {"trigger_id": trigger, "input_state": row["state"], "input": json.loads(row["body"]),
-                "excluded_tickets": json.loads(row["excluded"]), "thread": row["chat_sid"],
+        return {"trigger_id": trigger, "input_state": row["routing_state"], "input": json.loads(row["body"]),
+                "excluded_tickets": json.loads(row["excluded"]), "thread": row["sid"],
                 "related_tickets": toolbox.coordinator.tickets(db),
                 "recent_messages": [message_view(json.loads(item["payload"]), item["at"]) for item in reversed(db.execute(
-                    "SELECT payload,at FROM chat_messages WHERE sid=? ORDER BY seq DESC LIMIT 5", (ctx.session_id,)
+                    "SELECT payload,at FROM messages WHERE sid=? AND state='done' ORDER BY seq DESC LIMIT 5", (ctx.session_id,)
                 ).fetchall())],
                 "recent_replies": [json.loads(item[0])["text"] for item in reversed(db.execute(
                     "SELECT body FROM events WHERE sid=? AND kind='message.reply' ORDER BY id DESC LIMIT 5", (ctx.session_id,)
@@ -57,9 +57,9 @@ def run_turn(ctx):
     frozen = ctx.atomic("router.context", ctx.prompt, context)
     result = run_loop(ctx, INSTRUCTION, frozen, toolbox)
     with ctx.lease.write() as db:
-        row = db.execute("SELECT state FROM routing_inputs WHERE id=?", (trigger,)).fetchone()
+        row = db.execute("SELECT routing_state FROM messages WHERE id=?", (trigger,)).fetchone()
         if row[0] == "pending":
             # 只有一句自然语言而没有提交路由决定时，明确留在核对状态，避免静默丢弃输入。
-            db.execute("UPDATE routing_inputs SET state='review' WHERE id=?", (trigger,))
+            db.execute("UPDATE messages SET routing_state='review' WHERE id=?", (trigger,))
             ctx.store.event(db, ctx.session_id, "message.review", {"trigger_id": trigger, "reason": "模型未提交路由决定"})
     return {**result, "silent": True, "observed_jobs": sorted(toolbox.builtins.completed_jobs)}

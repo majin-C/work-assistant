@@ -47,10 +47,14 @@ def assistant(text="", tool=None, args=None):
 
 
 def model_context(messages):
-    context = json.loads(messages[1]["content"])
-    context["steering"] = [json.loads(item["content"])["message"] for item in messages[2:]
+    # Pi 保留此前轮次的完整对话；按本轮 ticket_id 输入定位边界，随后才是当前插话/工具结果。
+    start = max(index for index, item in enumerate(messages)
+                if item["role"] == "user" and isinstance(item["content"], str)
+                and "ticket_id" in json.loads(item["content"]))
+    context = json.loads(messages[start]["content"])
+    context["steering"] = [json.loads(item["content"])["message"] for item in messages[start + 1:]
                            if item["role"] == "user"]
-    tool_outputs = [json.loads(item["content"]) for item in messages if item["role"] == "tool"]
+    tool_outputs = [json.loads(item["content"]) for item in messages[start + 1:] if item["role"] == "tool"]
     if tool_outputs:
         context["analysis"] = tool_outputs[-1]
     return context
@@ -61,12 +65,12 @@ def test_router_rolls_back_and_accepts_redelivery(tmp_path):
     router = Router(store)
     request = message("trigger", mentions_agent=True)
     with store.transaction() as db:
-        db.execute("""CREATE TRIGGER reject_message BEFORE INSERT ON chat_messages
+        db.execute("""CREATE TRIGGER reject_message BEFORE INSERT ON messages
                       BEGIN SELECT RAISE(ABORT, 'test interruption'); END""")
     with pytest.raises(sqlite3.IntegrityError, match="test interruption"):
         router.accept(request)
     with store.transaction() as db:
-        for table in ("conversations", "sessions", "turns", "inbox", "events", "chat_messages", "routing_inputs"):
+        for table in ("sessions", "turns", "inbox", "events", "messages"):
             assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0, table
         db.execute("DROP TRIGGER reject_message")
     reopened = Router(Store(store.path))

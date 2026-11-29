@@ -53,7 +53,7 @@ def test_demo_processes_route_execute_and_reply(tmp_path):
                 deadline = time.monotonic() + 150
                 while True:
                     with store.connection() as db:
-                        routed = db.execute("SELECT task_sid FROM routing_inputs WHERE id=?", (trigger,)).fetchone()[0]
+                        routed = db.execute("SELECT task_sid FROM messages WHERE id=?", (trigger,)).fetchone()[0]
                         terminal = db.execute("SELECT state,output,error FROM turns WHERE sid=? AND state IN ('done','failed') ORDER BY id", (routed,)).fetchone()
                     if terminal:
                         assert terminal["state"] == "done", terminal["error"]
@@ -62,8 +62,14 @@ def test_demo_processes_route_execute_and_reply(tmp_path):
                     assert time.monotonic() < deadline, "真实服务未在时限内完成工具任务"
                     time.sleep(0.2)
                 with store.connection() as db:
-                    job = db.execute("SELECT j.state,o.result FROM jobs j JOIN job_outputs o ON o.job_id=j.id WHERE j.name='bash'").fetchone()
-                    assert job["state"] == "done" and json.loads(job["result"])["stdout"] == "SANDBOX_OK"
+                    job = db.execute("SELECT state,result FROM jobs WHERE name='bash'").fetchone()
+                    result = json.loads(job["result"])
+                    # 模型可能追加退出码说明，验证真实命令成功并产出标记，而不约束额外说明。
+                    assert job["state"] == "done" and result["exit_code"] == 0 and not result["timed_out"]
+                    assert "SANDBOX_OK" in result["stdout"]
+                    # 确认 CLI 启动的 Router 与 Worker 都实际使用 Pi，并提交了各自的上下文。
+                    assert db.execute("SELECT count(*) FROM agent_contexts").fetchone()[0] == 2
+                    assert db.execute("SELECT count(*) FROM steps WHERE key LIKE 'pi.model.%' AND state='done'").fetchone()[0] >= 2
                 # 六个独立角色均由真实 CLI 启动；飞书投递另由离线适配器测试覆盖。
                 assert all(f"[{role}]" in log_path.read_text(encoding="utf-8", errors="replace")
                            for role in ("router", "router-agent", "agent-1", "agent-2", "tool-1", "tool-2"))

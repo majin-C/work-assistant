@@ -115,7 +115,7 @@ def test_parent_root_and_thread_are_distinct_and_paginated(tmp_path):
     assert [m["message_id"] for m in first["messages"] + second["messages"]] == ["root", "parent", "child"]
     assert second["next_offset"] is None
     with store.connection() as db:
-        fields = {r["name"] for r in db.execute("PRAGMA table_info(chat_messages)")}
+        fields = {r["name"] for r in db.execute("PRAGMA table_info(messages)")}
     assert {"source", "at", "payload"} <= fields
 
 
@@ -124,11 +124,11 @@ def test_message_timestamp_and_reference_changes_obey_idempotency(tmp_path):
     router = Router(store)
     accepted = receive(router, "first", "第一次接收")
     with store.connection() as db:
-        [initial] = db.execute("SELECT at FROM chat_messages").fetchall()
+        [initial] = db.execute("SELECT at FROM messages").fetchall()
     assert Router(Store(store.path)).accept({"message_id": "first", "text": "第一次接收", "sender_id": "user",
                                            "chat_type": "group", "chat_id": "group"}) == accepted
     with store.connection() as db:
-        assert [r[0] for r in db.execute("SELECT at FROM chat_messages")] == [initial[0]]
+        assert [r[0] for r in db.execute("SELECT at FROM messages")] == [initial[0]]
     receive(router, "explicit", "带平台时间", at="2026-11-27T08:00:00+08:00")
     assert receive(router, "explicit", "带平台时间", at="2026-11-27T00:00:00Z")["action"] == "stored"
     with pytest.raises(ValueError, match="不同内容"):

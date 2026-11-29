@@ -30,7 +30,7 @@ flowchart LR
 | --- | --- |
 | [api.py](../superagent_runtime/api.py)、[feishu.py](../superagent_runtime/feishu.py) | HTTP 接收与 SSE 回放。飞书文本接收、引用映射与回复投递。 |
 | [messages.py](../superagent_runtime/messages.py)、[router.py](../superagent_runtime/router.py) | 统一消息字段、UTC 时间和引用元数据。入库去重、规则分派、排队、退回和直接回复。 |
-| [router_agent.py](../superagent_runtime/router_agent.py)、[chat_agent.py](../superagent_runtime/chat_agent.py)、[llm.py](../superagent_runtime/llm.py) | 主会话决定消息归属。Worker 推进任务轮次。两者共享 DeepSeek 原生工具调用循环。 |
+| [router_agent.py](../superagent_runtime/router_agent.py)、[chat_agent.py](../superagent_runtime/chat_agent.py)、[pi_harness.py](../superagent_runtime/pi_harness.py)、[llm.py](../superagent_runtime/llm.py) | 主会话决定消息归属，Worker 推进任务轮次。两者共享 Pi 的 Agent 循环与压缩，llm 只负责 DeepSeek 传输和结构化判断。 |
 | [agent_tools.py](../superagent_runtime/agent_tools.py)、[coordinator.py](../superagent_runtime/coordinator.py) | 按角色注册和校验工具，在当前聊天与任务范围内读取、分派和报告。 |
 | [builtin_tools.py](../superagent_runtime/builtin_tools.py)、[docker_tool.py](../superagent_runtime/docker_tool.py)、[sandbox/](../superagent_runtime/sandbox/) | 文本、图片、技能和作业管理。将 Bash 和文本统计交给具备资源限制的容器。 |
 | [store.py](../superagent_runtime/store.py)、[runtime.py](../superagent_runtime/runtime.py) | SQLite 事务、轮次与作业认领、持久步骤、插话、租约接管和事件写入。 |
@@ -38,7 +38,7 @@ flowchart LR
 
 ## 从消息到结果
 
-1. 接入层规范化消息，规则路由在同一事务写入 `chat_messages`、路由输入和需要的队列记录。用当前聊天与消息 ID 去重，同 ID 同内容重投返回首次结果。
+1. 飞书回调先在 `messages` 写入原始事件，状态为 `ready`。后台处理线程在另一事务完成规范化、原地补齐路由信息及需要的队列记录，接收状态改为 `done`。HTTP 请求直接完成规范化写入。消息身份由来源、聊天类型、聊天 ID 和平台消息 ID 确定，同内容重投返回首次结果。
 2. 普通群消息只保存为聊天历史，也会补充到订阅该群的任务备注。明确引用一个已关联的同聊天任务时，规则直接分派。其他被 @ 的群消息和私聊消息进入主会话队列。
 3. Router 主会话按聊天读取候选任务和消息上下文，提交 `accept`（新任务）、`attach`（继续任务）、`ignore`（闲聊、澄清或无需工作）或 `stop`。没有明确决定的回复进入 `review`，可以重新排入研判。群任务的历史窗口取触发时最近十条同群消息。
 4. Worker 领取任务 Session 的队首轮次。继续请求和执行中插话经过归属判断。错投可以退回 Router，沿用 `trigger_id`，排除已退回它的任务。向正在运行的任务发送插话时，下一个模型边界读取新增输入。越过最后一个模型边界的插话会进入后续轮次。
@@ -50,13 +50,26 @@ flowchart LR
 
 | 记录 | 用途 |
 | --- | --- |
-| `conversations`、`chat_messages` | 聊天对应的主 Session、消息原文、来源、时间、引用和接收响应。 |
-| `router_sessions`、`routing_inputs` | 主会话队列归属。每条触发输入记录状态、任务目标、路由决定和退回排除项。 |
-| `sessions`、`turns`、`inbox` | 任务 Session、队列中的执行轮次与插话。两个 Worker 可同时推进不同 Session。 |
+| `sessions` | `id`、`parent`、`role`；主会话的 `chat_type/chat_id`；任务的 `title/scope/state`、备注数组 `notes` 及订阅原因 `follow_reason`。 |
+| `messages` | 同一记录保存接收原文、标准化消息、引用及路由状态。`direction` 区分 in/out，出站记录兼作可靠投递队列。 |
+| `turns` | Session 下有序执行的轮次，保存输入、状态、认领代次、租约和最终输出。 |
+| `inbox` | 同 Session 内的消息投递和插话，保存请求去重键、目标轮次及模型读取边界。 |
 | `steps` | 模型调用、工具调用和模型边界的输入及已提交结果。恢复时按轮次与步骤键复用。 |
-| `jobs`、`background_jobs`、`job_outputs` | 容器作业的执行状态、检查点、结果和后台通知。 |
+| `agent_contexts` | `sid` 对应独立 Pi 会话；`turn` 标识最新提交轮次；`messages` 保存模型消息、工具调用结果及压缩摘要。通过租约事务与 `pi.commit` 检查点同时提交。 |
+| `jobs` | 工具名、参数、回放策略、状态、租约、检查点、`result/error`、后台标记 `background` 及通知状态 `notify`。 |
 | `events` | 状态变更与可重放结果。API 按聊天 Session 推送相关事件。 |
-| `feishu_incoming`、`feishu_links`、`feishu_deliveries` | 飞书收件、引用归属和待发送回复。 |
+
+`messages` 的字段按执行阶段使用。
+
+| 字段 | 含义 |
+| --- | --- |
+| `seq`、`id` | 入库顺序及稳定内部 ID。入站 ID 也是 trigger_id，出站 ID 也是发送幂等 UUID。 |
+| `sid`、`source`、`chat_type`、`chat_id`、`message_id`、`direction` | 所属主会话、来源、平台聊天身份、平台消息 ID 和收发方向。出站平台 ID 在发送确认后写入。 |
+| `raw`、`payload`、`at`、`state`、`response` | 平台原始事件、标准化 JSON、时间、接收/发送状态及接收回执。入站 state 为 ready/done/failed，出站为 ready/running/done。 |
+| `body`、`routing_state`、`task_sid`、`router_turn`、`excluded`、`decision` | 固定的任务输入和群聊快照、路由状态、目标任务、路由轮次、排除任务及决定。接收完成和业务分配各有状态。 |
+| `event_id`、`epoch`、`until`、`error` | 出站消息对应事件、投递认领代次、重试或租约时间及最近一次发送错误。 |
+
+普通群消息也具有稳定输入 ID，后续按引用读取和重新研判沿用同一条消息。工具通知和 Worker 报告通过轮次传递，一项任务可以有多个轮次、步骤、消息投递和工具作业。
 
 ## 工具等待和故障恢复
 

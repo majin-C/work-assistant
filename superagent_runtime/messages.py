@@ -57,7 +57,7 @@ def message_view(payload, at):
 def read_message(db, chat_sid, message_id, source):
     """始终带当前聊天范围查原文，即使消息未触发任务或已超出最近历史窗口。"""
     row = db.execute(
-        "SELECT payload,at FROM chat_messages WHERE sid=? AND message_id=? AND source=?",
+        "SELECT payload,at FROM messages WHERE sid=? AND message_id=? AND source=? AND state='done'",
         (chat_sid, message_id, source),
     ).fetchone()
     return message_view(json.loads(row["payload"]), row["at"]) if row else None

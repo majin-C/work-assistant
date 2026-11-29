@@ -47,7 +47,7 @@ def test_segment_analysis_in_real_containers(tmp_path, monkeypatch, real_model):
     })
     assert run_worker(store, router_agent.run_turn, queue="router", once=True)
     with store.connection() as db:
-        task = db.execute("SELECT task_sid FROM routing_inputs WHERE id=?", (accepted["trigger_id"],)).fetchone()[0]
+        task = db.execute("SELECT task_sid FROM messages WHERE id=?", (accepted["trigger_id"],)).fetchone()[0]
     assert task
     # 模拟每个阶段由重新打开数据库的进程领取，实际容器输入包含空段和 Unicode 分行符。
     assert run_worker(store, chat_agent.run_turn, once=True)

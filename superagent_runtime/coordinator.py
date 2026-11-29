@@ -104,15 +104,15 @@ class Coordinator:
         return row
 
     def trigger(self, db, trigger):
-        row = db.execute("SELECT * FROM routing_inputs WHERE id=? AND chat_sid=?", (trigger, self.chat_sid)).fetchone()
+        row = db.execute("SELECT * FROM messages WHERE id=? AND sid=? AND direction='in' AND state='done'",
+                         (trigger, self.chat_sid)).fetchone()
         if row is None or (self.role == "worker" and row["task_sid"] != self.ctx.session_id):
             raise ValueError("当前角色不能访问该消息")
         return row
 
     def tickets(self, db):
         """主会话仅看到同一聊天的任务摘要，Worker 的上下文访问限于自己的任务。"""
-        rows = db.execute("""SELECT s.id,d.title,d.scope,d.state FROM sessions s
-                             LEFT JOIN task_details d ON d.sid=s.id WHERE s.parent=? ORDER BY s.rowid DESC LIMIT 30""",
+        rows = db.execute("SELECT id,title,scope,state FROM sessions WHERE parent=? ORDER BY rowid DESC LIMIT 30",
                           (self.chat_sid,)).fetchall()
         result = []
         for row in rows:
@@ -133,7 +133,7 @@ class Coordinator:
                 return {"status": "no_thread", "messages": [], "next_offset": None}
             root = meta["rootId"] or message["message_id"]
             rows = db.execute(
-                """SELECT payload,at FROM chat_messages WHERE sid=? AND source=? AND
+                """SELECT payload,at FROM messages WHERE sid=? AND source=? AND state='done' AND
                    (message_id=? OR json_extract(payload,'$.meta.rootId')=? OR
                     (? IS NOT NULL AND json_extract(payload,'$.meta.threadId')=?))
                    ORDER BY at,seq LIMIT ? OFFSET ?""",
@@ -163,10 +163,10 @@ class Coordinator:
             self.task(db, sid)
             if len(parts) == 2:
                 first = db.execute("SELECT prompt FROM turns WHERE sid=? ORDER BY id LIMIT 1", (sid,)).fetchone()
-                detail = db.execute("SELECT title,scope,state FROM task_details WHERE sid=?", (sid,)).fetchone()
+                detail = db.execute("SELECT title,scope,state,notes FROM sessions WHERE id=?", (sid,)).fetchone()
                 return {"ticket_id": sid, "original_request": json.loads(first[0]),
-                        "details": dict(detail) if detail else {},
-                        "notes": [r[0] for r in db.execute("SELECT text FROM task_notes WHERE sid=? ORDER BY id", (sid,))],
+                        "details": {key: detail[key] for key in ("title", "scope", "state")},
+                        "notes": json.loads(detail["notes"]),
                         "read": [f"ticket/{sid}/inputs", f"ticket/{sid}/transcript"]}
             section = parts[2]
             if section in ("inputs", "transcript", "assignments"):
@@ -186,7 +186,7 @@ class Coordinator:
             row = self.trigger(db, parts[1])
             if len(parts) == 3:
                 return self.read_reference(db, row, parts[2], offset, limit)
-            return {"trigger_id": row["id"], "state": row["state"], "ticket_id": row["task_sid"],
+            return {"trigger_id": row["id"], "state": row["routing_state"], "ticket_id": row["task_sid"],
                     "excluded_tickets": json.loads(row["excluded"]), "input": json.loads(row["body"]),
                     "context": {part: f"trigger/{row['id']}/{part}" for part in ("message", "parent", "root", "thread")}}
         elif resource in ("thread", "triggers", "decisions"):
@@ -194,9 +194,9 @@ class Coordinator:
                 raise ValueError("当前角色不能读取其他聊天")
             if self.role != "router":
                 raise ValueError("Worker 通过自己的 ticket 资源读取上下文")
-            values = [{"trigger_id": r["id"], "state": r["state"], "ticket_id": r["task_sid"],
+            values = [{"trigger_id": r["id"], "state": r["routing_state"], "ticket_id": r["task_sid"],
                        "input": json.loads(r["body"]), "decision": json.loads(r["decision"]) if r["decision"] else None}
-                      for r in db.execute("SELECT * FROM routing_inputs WHERE chat_sid=? ORDER BY rowid", (self.chat_sid,))]
+                      for r in db.execute("SELECT * FROM messages WHERE sid=? AND direction='in' AND state='done' ORDER BY seq", (self.chat_sid,))]
         else:
             raise ValueError("可读取 tickets、trigger/<id>、thread/<id>、ticket/<id> 及其 inputs、transcript、result、assignment")
         return {"items": values[offset:offset + limit], "next_offset": offset + limit if offset + limit < len(values) else None}
@@ -206,7 +206,7 @@ class Coordinator:
         for decision in args.decisions:
             try:
                 trigger = self.trigger(db, decision.trigger_id)
-                if trigger["state"] == "observed":
+                if trigger["routing_state"] == "observed":
                     raise ValueError("普通群消息只用于上下文，当前策略要求 @ 或私聊才能发起工作")
                 if decision.kind == "accept":
                     if not decision.title:
@@ -219,17 +219,17 @@ class Coordinator:
                 elif decision.kind == "ignore":
                     if not decision.reason:
                         raise ValueError("ignore 需要 reason")
-                    if trigger["state"] == "assigned":
+                    if trigger["routing_state"] == "assigned":
                         raise ValueError("已交付 Worker 的消息由 Worker 判断是否退回")
-                    db.execute("UPDATE routing_inputs SET state='ignored',decision=? WHERE id=?",
+                    db.execute("UPDATE messages SET routing_state='ignored',decision=? WHERE id=?",
                                (pack({"kind": "ignore", "reason": decision.reason}), decision.trigger_id))
                     value = {"decision": "ignore"}
                 else:
                     # 已交付的输入只能由所属 Worker 退回，不能改写它的归属状态。
-                    if trigger["state"] != "pending":
+                    if trigger["routing_state"] != "pending":
                         raise ValueError("停止决定需要一条等待研判的新请求")
                     self.stop(db, decision.ticket_id)
-                    db.execute("UPDATE routing_inputs SET state='ignored',decision=? WHERE id=?",
+                    db.execute("UPDATE messages SET routing_state='ignored',decision=? WHERE id=?",
                                (pack({"kind": "stop", "ticket_id": decision.ticket_id, "reason": decision.reason}), decision.trigger_id))
                     value = {"ticket_id": decision.ticket_id, "decision": "stop"}
                 results.append({"trigger_id": decision.trigger_id, "kind": decision.kind, **value})
@@ -239,14 +239,10 @@ class Coordinator:
 
     def stop(self, db, ticket_id):
         self.task(db, ticket_id)
-        original = json.loads(db.execute("SELECT prompt FROM turns WHERE sid=? ORDER BY id LIMIT 1", (ticket_id,)).fetchone()[0])
-        db.execute("""INSERT INTO task_details(sid,title,scope,state) VALUES(?,?,?,'stopped')
-                      ON CONFLICT(sid) DO UPDATE SET state='stopped'""",
-                   (ticket_id, original["message"]["text"][:160], original["message"]["text"]))
+        db.execute("UPDATE sessions SET state='stopped' WHERE id=?", (ticket_id,))
         for job in db.execute("""SELECT j.id FROM jobs j JOIN turns t ON t.id=j.turn
                                 WHERE t.sid=? AND j.state IN ('ready','running','review')""", (ticket_id,)).fetchall():
-            db.execute("UPDATE jobs SET state='failed',epoch=epoch+1 WHERE id=?", (job[0],))
-            db.execute("INSERT OR IGNORE INTO job_outputs(job_id,error) VALUES(?,?)", (job[0], "用户停止任务"))
+            db.execute("UPDATE jobs SET state='failed',epoch=epoch+1,error='用户停止任务' WHERE id=?", (job[0],))
         for turn in db.execute("SELECT id FROM turns WHERE sid=? AND state NOT IN ('done','failed')", (ticket_id,)).fetchall():
             db.execute("UPDATE turns SET state='failed',error='用户停止任务',epoch=epoch+1 WHERE id=?", (turn[0],))
             self.ctx.store.task_event(db, ticket_id, turn[0], "task.failed", error="用户停止任务")
@@ -273,7 +269,7 @@ class Coordinator:
         if name == "orchestrator_trigger_requeue":
             row = self.trigger(db, args.trigger_id)
             # 重排评估不能提升普通群消息的触发级别，也不能从 Worker 手中夺走输入。
-            if row["state"] in ("observed", "assigned"):
+            if row["routing_state"] in ("observed", "assigned"):
                 raise ValueError("普通群消息不能触发工作，已交给任务的消息须由 Worker 退回")
             turn = self.router.enqueue(db, args.trigger_id)
             return {"queued": True, "turn_id": turn}
@@ -286,14 +282,14 @@ class Coordinator:
             if args.resource in ("parent", "root"):
                 return self.read_reference(db, row, args.resource, args.offset, 20)
             if args.resource == "thread":
-                return self.read(db, Read(resource=f"thread/{row['chat_sid']}", offset=args.offset))
+                return self.read(db, Read(resource=f"thread/{row['sid']}", offset=args.offset))
             return self.read(db, Read(resource=f"trigger/{row['id']}", offset=args.offset))
         if name == "orchestrator_eval_decide":
             if args.decision == "unavailable":
                 row = self.trigger(db, args.trigger_id)
-                if row["state"] != "pending":
+                if row["routing_state"] != "pending":
                     raise ValueError("只能把等待研判的消息标记为无法判断")
-                db.execute("UPDATE routing_inputs SET state='review' WHERE id=?", (args.trigger_id,))
+                db.execute("UPDATE messages SET routing_state='review' WHERE id=?", (args.trigger_id,))
                 return {"decision": "unavailable", "reason": args.reason}
             kind = "accept" if args.decision == "accept" else "ignore"
             return self.route(db, Routes(decisions=[RouteItem(trigger_id=args.trigger_id, kind=kind,
@@ -301,7 +297,7 @@ class Coordinator:
         if name in ("orchestrator_ticket_retry", "orchestrator_ticket_request_status", "orchestrator_ticket_note"):
             self.task(db, args.ticket_id)
             # 停止任务后不能通过备注或重试工具悄悄重新启动，新的工作应明确新建任务。
-            detail = db.execute("SELECT state FROM task_details WHERE sid=?", (args.ticket_id,)).fetchone()
+            detail = db.execute("SELECT state FROM sessions WHERE id=?", (args.ticket_id,)).fetchone()
             if detail and detail[0] == "stopped":
                 raise ValueError("该任务已停止，请为新的工作创建任务")
             latest = db.execute("SELECT * FROM turns WHERE sid=? ORDER BY id DESC LIMIT 1", (args.ticket_id,)).fetchone()
@@ -315,10 +311,10 @@ class Coordinator:
                 turn = self.ctx.store.new_turn(db, args.ticket_id, json.loads(latest["prompt"]))
                 return {"ticket_id": args.ticket_id, "turn_id": turn}
             text = args.text if name == "orchestrator_ticket_note" else "请报告当前任务状态。"
-            db.execute("INSERT INTO task_notes(sid,text) VALUES(?,?)", (args.ticket_id, text))
+            db.execute("UPDATE sessions SET notes=json_insert(notes,'$[#]',?) WHERE id=?", (text, args.ticket_id))
             if name == "orchestrator_ticket_request_status":
                 source = self.trigger(db, self.ctx.prompt["trigger_id"])
-                if source["state"] == "pending":
+                if source["routing_state"] == "pending":
                     self.router.assign(db, source["id"], args.ticket_id)
             else:
                 body = json.loads(latest["prompt"])
@@ -331,7 +327,7 @@ class Coordinator:
             self.ctx.store.event(db, self.ctx.session_id, "worker.report", args.model_dump())
             self.ctx.store.task_event(db, self.ctx.session_id, self.ctx.id, "task.progress",
                                       report_state=args.state, summary=args.summary)
-            db.execute("UPDATE task_details SET state=? WHERE sid=?", (args.state, self.ctx.session_id))
+            db.execute("UPDATE sessions SET state=? WHERE id=?", (args.state, self.ctx.session_id))
             # 报告本身也是持久化主会话输入，进程退出后仍会被协调器消费。
             self.ctx.store.new_turn(db, self.chat_sid, {"role": "router", "trigger_id": self.ctx.prompt["trigger_id"],
                 "worker_report": {"ticket_id": self.ctx.session_id, **args.model_dump()}})
@@ -340,12 +336,12 @@ class Coordinator:
             if args.thread != self.chat_sid:
                 raise ValueError("线程应使用当前聊天的 thread ID")
             if name == "orchestrator_thread_unsubscribe":
-                changed = db.execute("DELETE FROM task_threads WHERE chat_sid=?", (self.chat_sid,)).rowcount
+                changed = db.execute("UPDATE sessions SET follow_reason=NULL WHERE parent=? AND follow_reason IS NOT NULL", (self.chat_sid,)).rowcount
                 return {"removed": bool(changed), "thread": args.thread}
             if name == "orchestrator_thread_follow":
-                db.execute("INSERT OR REPLACE INTO task_threads VALUES(?,?,?)", (self.ctx.session_id, self.chat_sid, args.reason))
+                db.execute("UPDATE sessions SET follow_reason=? WHERE id=?", (args.reason, self.ctx.session_id))
                 return {"followed": True, "thread": args.thread}
-            db.execute("DELETE FROM task_threads WHERE sid=? AND chat_sid=?", (self.ctx.session_id, self.chat_sid))
+            db.execute("UPDATE sessions SET follow_reason=NULL WHERE id=? AND parent=?", (self.ctx.session_id, self.chat_sid))
             return {"removed": True, "thread": args.thread}
         raise ValueError("未知协调工具")
 

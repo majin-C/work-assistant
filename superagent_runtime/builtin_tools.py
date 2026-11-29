@@ -69,8 +69,7 @@ class Builtins:
 
     def job(self, job_id):
         with self.ctx.store.connection() as db:
-            row = db.execute("""SELECT j.*,o.result,o.error FROM jobs j JOIN turns t ON t.id=j.turn
-                                LEFT JOIN job_outputs o ON o.job_id=j.id WHERE j.id=? AND t.sid=?""",
+            row = db.execute("SELECT j.* FROM jobs j JOIN turns t ON t.id=j.turn WHERE j.id=? AND t.sid=?",
                              (job_id, self.ctx.session_id)).fetchone()
         if row is None:
             raise ValueError("该 Job 不属于当前 Session")
@@ -105,7 +104,7 @@ class Builtins:
                 time.sleep(0.1)
             if value["state"] not in ("done", "failed", "review"):
                 with self.ctx.lease.write() as db:
-                    db.execute("UPDATE background_jobs SET notify=1 WHERE job_id=? AND notify=0", (started["job_id"],))
+                    db.execute("UPDATE jobs SET notify=1 WHERE id=? AND notify=0", (started["job_id"],))
                     self.ctx.store.notify_job(db, started["job_id"])
             return value
         if name == "job_output":
@@ -125,10 +124,9 @@ class Builtins:
             if current["state"] in ("done", "failed", "review"):
                 return current
             with self.ctx.lease.write() as db:
-                changed = db.execute("UPDATE jobs SET state='failed',epoch=epoch+1 WHERE id=? AND state IN ('ready','running')",
-                                     (args.job_id,)).rowcount
+                changed = db.execute("UPDATE jobs SET state='failed',epoch=epoch+1,error=? WHERE id=? AND state IN ('ready','running')",
+                                     (args.reason or "已取消", args.job_id)).rowcount
                 if changed:
-                    db.execute("INSERT INTO job_outputs(job_id,error) VALUES(?,?)", (args.job_id, args.reason or "已取消"))
                     self.ctx.store.notify_job(db, args.job_id)
             # Job 失去执行权后，工具进程会停止稳定名称的容器。进程失联时容器内截止时间仍有效。
             from .docker_tool import stop_shell

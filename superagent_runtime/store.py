@@ -14,7 +14,11 @@ def pack(value):
 
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, parent TEXT REFERENCES sessions(id));
+-- 主会话身份、任务说明、备注和当前聊天订阅均属于 Session，随同一记录更新。
+CREATE TABLE IF NOT EXISTS sessions(
+ id TEXT PRIMARY KEY, parent TEXT REFERENCES sessions(id), role TEXT NOT NULL DEFAULT 'worker',
+ chat_type TEXT, chat_id TEXT, title TEXT, scope TEXT, state TEXT NOT NULL DEFAULT 'active',
+ notes TEXT NOT NULL DEFAULT '[]', follow_reason TEXT, UNIQUE(chat_type,chat_id));
 CREATE TABLE IF NOT EXISTS turns(
  id INTEGER PRIMARY KEY, sid TEXT NOT NULL REFERENCES sessions(id), prompt TEXT NOT NULL,
  state TEXT NOT NULL DEFAULT 'ready', epoch INTEGER NOT NULL DEFAULT 0,
@@ -30,41 +34,33 @@ CREATE TABLE IF NOT EXISTS jobs(
  id TEXT PRIMARY KEY, turn INTEGER NOT NULL REFERENCES turns(id), key TEXT NOT NULL,
  name TEXT NOT NULL, args TEXT NOT NULL, policy TEXT NOT NULL, state TEXT NOT NULL,
  epoch INTEGER NOT NULL DEFAULT 0, until REAL NOT NULL DEFAULT 0, progress TEXT,
+ result TEXT, error TEXT, background INTEGER NOT NULL DEFAULT 0, notify INTEGER NOT NULL DEFAULT 0,
  UNIQUE(turn,key));
 CREATE INDEX IF NOT EXISTS job_queue ON jobs(state,until);
 CREATE TABLE IF NOT EXISTS events(
  id INTEGER PRIMARY KEY, sid TEXT NOT NULL REFERENCES sessions(id), kind TEXT NOT NULL, body TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS session_events ON events(sid,id);
-CREATE TABLE IF NOT EXISTS conversations(
- sid TEXT PRIMARY KEY REFERENCES sessions(id), chat_type TEXT NOT NULL, chat_id TEXT NOT NULL,
- UNIQUE(chat_type,chat_id));
-CREATE TABLE IF NOT EXISTS chat_messages(
- -- 来源与 UTC 时间作为可查询列，原生回复/根帖/话题关系随完整消息保存在 payload.meta。
- seq INTEGER PRIMARY KEY, sid TEXT NOT NULL REFERENCES conversations(sid),
- message_id TEXT NOT NULL, source TEXT NOT NULL, at TEXT NOT NULL,
- payload TEXT NOT NULL, response TEXT NOT NULL, UNIQUE(sid,message_id));
-CREATE INDEX IF NOT EXISTS chat_history ON chat_messages(sid,seq);
-CREATE INDEX IF NOT EXISTS chat_timeline ON chat_messages(sid,at,seq);
-CREATE TABLE IF NOT EXISTS router_sessions(sid TEXT PRIMARY KEY REFERENCES sessions(id));
-CREATE TABLE IF NOT EXISTS routing_inputs(
- id TEXT PRIMARY KEY, chat_sid TEXT NOT NULL REFERENCES conversations(sid), message_id TEXT NOT NULL,
- body TEXT NOT NULL, state TEXT NOT NULL, task_sid TEXT REFERENCES sessions(id),
- router_turn INTEGER REFERENCES turns(id), excluded TEXT NOT NULL DEFAULT '[]',
- decision TEXT, UNIQUE(chat_sid,message_id));
-CREATE INDEX IF NOT EXISTS routing_tasks ON routing_inputs(task_sid,state);
-CREATE TABLE IF NOT EXISTS task_details(
- sid TEXT PRIMARY KEY REFERENCES sessions(id), title TEXT NOT NULL, scope TEXT NOT NULL,
- state TEXT NOT NULL DEFAULT 'active');
-CREATE TABLE IF NOT EXISTS task_notes(
- id INTEGER PRIMARY KEY, sid TEXT NOT NULL REFERENCES sessions(id), text TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS task_threads(
- sid TEXT NOT NULL REFERENCES sessions(id), chat_sid TEXT NOT NULL REFERENCES conversations(sid),
- reason TEXT NOT NULL, PRIMARY KEY(sid,chat_sid));
-CREATE TABLE IF NOT EXISTS job_outputs(
- job_id TEXT PRIMARY KEY REFERENCES jobs(id), result TEXT, error TEXT);
-CREATE TABLE IF NOT EXISTS background_jobs(
- job_id TEXT PRIMARY KEY REFERENCES jobs(id), sid TEXT NOT NULL REFERENCES sessions(id),
- notify INTEGER NOT NULL DEFAULT 1);
+-- Pi 的会话上下文与业务队列分开保存；每个 Session 只保留最新有效的模型视图。
+-- 完整请求、工具结果和压缩结果仍可从 turns/steps 重放，压缩不会删除业务历史。
+CREATE TABLE IF NOT EXISTS agent_contexts(
+ sid TEXT PRIMARY KEY REFERENCES sessions(id), turn INTEGER NOT NULL REFERENCES turns(id),
+ messages TEXT NOT NULL);
+-- 一条入站消息从 raw 接收到标准化及路由均更新自身。出站记录同时承担持久化投递。
+-- state 表示接收/发送状态，routing_state 单独记录业务分配，两个生命周期各自清晰。
+CREATE TABLE IF NOT EXISTS messages(
+ seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, sid TEXT REFERENCES sessions(id),
+ source TEXT NOT NULL, chat_type TEXT NOT NULL, chat_id TEXT NOT NULL, message_id TEXT,
+ direction TEXT NOT NULL DEFAULT 'in', raw TEXT, payload TEXT, at TEXT,
+ state TEXT NOT NULL DEFAULT 'ready', response TEXT, body TEXT, routing_state TEXT,
+ task_sid TEXT REFERENCES sessions(id), router_turn INTEGER REFERENCES turns(id),
+ excluded TEXT NOT NULL DEFAULT '[]', decision TEXT,
+ event_id INTEGER UNIQUE REFERENCES events(id), epoch INTEGER NOT NULL DEFAULT 0,
+ until REAL NOT NULL DEFAULT 0, error TEXT,
+ UNIQUE(source,chat_type,chat_id,message_id));
+CREATE INDEX IF NOT EXISTS message_history ON messages(sid,state,seq);
+CREATE INDEX IF NOT EXISTS message_timeline ON messages(sid,at,seq);
+CREATE INDEX IF NOT EXISTS message_tasks ON messages(task_sid,routing_state);
+CREATE INDEX IF NOT EXISTS message_intake ON messages(direction,source,state,seq);
 """
 
 # 这两个类的作用是让 except 能区分两种退出原因
@@ -116,8 +112,8 @@ class Store:
         # 只有聊天任务直属于聊天会话。公开事件与产生它的运行状态共用事务。
         db.execute(
             """INSERT INTO events(sid,kind,body)
-               SELECT c.sid,?,? FROM sessions s JOIN conversations c ON c.sid=s.parent
-               WHERE s.id=?""",
+               SELECT c.id,?,? FROM sessions s JOIN sessions c ON c.id=s.parent
+               WHERE s.id=? AND c.role='router'""",
             (kind, pack({"task_id": sid, "turn_id": turn, **data}), sid),
         )
 
@@ -128,7 +124,7 @@ class Store:
         return sid
 
     def new_session(self, db, sid, parent):
-        db.execute("INSERT INTO sessions VALUES(?,?)", (sid, parent))
+        db.execute("INSERT INTO sessions(id,parent) VALUES(?,?)", (sid, parent))
         self.event(db, sid, "session.created", {"parent": parent})
 
     def submit(self, sid, body, kind="prompt", request_id=None):
@@ -186,12 +182,13 @@ class Store:
 
     def notify_job(self, db, job_id):
         """已经完成且需要通知的后台作业只登记一次后续轮次。"""
-        job = db.execute("""SELECT j.turn,j.state,b.sid FROM jobs j JOIN background_jobs b ON b.job_id=j.id
-                            WHERE j.id=? AND b.notify=1 AND j.state IN ('done','failed','review')""", (job_id,)).fetchone()
+        job = db.execute("""SELECT j.turn,j.state,t.sid FROM jobs j JOIN turns t ON t.id=j.turn
+                            WHERE j.id=? AND j.background=1 AND j.notify=1
+                            AND j.state IN ('done','failed','review')""", (job_id,)).fetchone()
         if job:
             prompt = json.loads(db.execute("SELECT prompt FROM turns WHERE id=?", (job["turn"],)).fetchone()[0])
             prompt["job_notification"] = {"job_id": job_id, "state": job["state"]}
-            db.execute("UPDATE background_jobs SET notify=2 WHERE job_id=?", (job_id,))
+            db.execute("UPDATE jobs SET notify=2 WHERE id=?", (job_id,))
             self.new_turn(db, job["sid"], prompt)
 
     def claim(self, table, ttl, names=(), queue="worker"):
@@ -200,11 +197,11 @@ class Store:
             now = time.time()
             if table == "turns":
                 # Router 主会话与执行任务的队列各自领取，模型路由不会占用两个 Worker 槽位。
-                role = "EXISTS" if queue == "router" else "NOT EXISTS"
+                role = "=" if queue == "router" else "!="
                 row = db.execute(
                     f"""SELECT * FROM turns t WHERE
                     (state='ready' OR (state='running' AND until<=?))
-                    AND {role}(SELECT 1 FROM router_sessions r WHERE r.sid=t.sid)
+                    AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=t.sid AND s.role {role} 'router')
                     AND NOT EXISTS(SELECT 1 FROM turns p WHERE p.sid=t.sid AND p.id<t.id
                                    AND p.state NOT IN ('done','failed')) ORDER BY id LIMIT 1""",
                     (now,),
@@ -226,10 +223,9 @@ class Store:
                 and row["policy"] == "never"
             ):
                 db.execute("UPDATE jobs SET state='review' WHERE id=?", (row["id"],))
-                background = db.execute("SELECT 1 FROM background_jobs WHERE job_id=?", (row["id"],)).fetchone()
-                if background:
+                if row["background"]:
                     # 已结束的启动轮次保持终态，后台结果未知通过新通知交给原 Session 核对。
-                    db.execute("INSERT OR IGNORE INTO job_outputs(job_id,error) VALUES(?,?)", (row["id"], "执行结果未知，需要人工核对"))
+                    db.execute("UPDATE jobs SET error=? WHERE id=?", ("执行结果未知，需要人工核对", row["id"]))
                     self.notify_job(db, row["id"])
                 else:
                     db.execute("UPDATE turns SET state='review' WHERE id=?", (row["turn"],))
@@ -256,14 +252,11 @@ class Store:
     def resolve(self, turn, key, value):
         """操作员从外部确认实际结果后，明确解除一次不确定调用。"""
         with self.transaction() as db:
-            background = db.execute("""SELECT j.id FROM jobs j JOIN background_jobs b ON b.job_id=j.id
-                                       WHERE j.turn=? AND j.key=? AND j.state='review'""", (turn, key)).fetchone()
+            background = db.execute("SELECT id FROM jobs WHERE turn=? AND key=? AND state='review' AND background=1",
+                                    (turn, key)).fetchone()
             if background:
                 job_id = background[0]
-                db.execute("UPDATE jobs SET state='done' WHERE id=?", (job_id,))
-                db.execute("""INSERT INTO job_outputs(job_id,result) VALUES(?,?)
-                              ON CONFLICT(job_id) DO UPDATE SET result=excluded.result,error=NULL""", (job_id, pack(value)))
-                db.execute("UPDATE background_jobs SET notify=1 WHERE job_id=?", (job_id,))
+                db.execute("UPDATE jobs SET state='done',result=?,error=NULL,notify=1 WHERE id=?", (pack(value), job_id))
                 self.notify_job(db, job_id)
                 return
             row = db.execute(

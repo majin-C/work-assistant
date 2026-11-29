@@ -7,32 +7,12 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from .messages import Message, message_time, read_message
+from .messages import Message, message_time
 from .router import Router
 from .store import pack
 
 
 logger = logging.getLogger(__name__)
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS feishu_incoming(
- message_id TEXT PRIMARY KEY, payload TEXT NOT NULL,
- state TEXT NOT NULL DEFAULT 'ready');
-CREATE TABLE IF NOT EXISTS feishu_links(
- message_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, task_id TEXT NOT NULL REFERENCES sessions(id));
-CREATE TABLE IF NOT EXISTS feishu_deliveries(
- event_id INTEGER PRIMARY KEY REFERENCES events(id), request_id TEXT NOT NULL UNIQUE,
- reply_to TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'ready',
- epoch INTEGER NOT NULL DEFAULT 0, until REAL NOT NULL DEFAULT 0, error TEXT, message_id TEXT);
-CREATE INDEX IF NOT EXISTS feishu_delivery_queue ON feishu_deliveries(state,until,event_id);
--- 飞书来源由消息 ID 和聊天身份共同确定。HTTP 入口允许另一个聊天复用相同消息 ID。
-CREATE VIEW IF NOT EXISTS feishu_sources AS
- SELECT i.message_id,c.sid AS chat_sid,c.chat_id FROM feishu_incoming i JOIN conversations c
- ON c.chat_id=json_extract(i.payload,'$.message.chat_id')
- AND c.chat_type=CASE json_extract(i.payload,'$.message.chat_type') WHEN 'p2p' THEN 'direct' ELSE 'group' END
- WHERE i.state='done';
-"""
-
-
 class FeishuAPI:
     """认证、令牌缓存和 API 编码均交给飞书 SDK。"""
 
@@ -64,14 +44,14 @@ class FeishuAPI:
 
 
 class FeishuGateway:
+    """接收、路由和回复都推进 messages 中的原记录，各阶段保持独立事务。"""
+
     def __init__(self, store, api):
         self.store, self.api = store, api
         self.router = Router(store)
-        with store.connection() as db:
-            db.executescript(SCHEMA)
 
     def receive(self, event):
-        """SDK 回调只持久化。模型和发送操作在回调返回后异步执行。"""
+        """SDK 回调只接住原始事件，平台重投由消息身份的唯一约束去重。"""
         sender, message = event["sender"], event["message"]
         if sender["sender_type"] != "user" or message["chat_type"] not in ("p2p", "group"):
             return
@@ -80,104 +60,82 @@ class FeishuGateway:
             return
         with self.store.transaction() as db:
             db.execute(
-                "INSERT OR IGNORE INTO feishu_incoming(message_id,payload) VALUES(?,?)",
-                (message["message_id"], pack(event)),
+                """INSERT OR IGNORE INTO messages(id,source,chat_type,chat_id,message_id,raw)
+                   VALUES(?,'feishu',?,?,?,?)""",
+                (uuid.uuid4().hex, "direct" if message["chat_type"] == "p2p" else "group",
+                 message["chat_id"], message["message_id"], pack(event)),
             )
 
     def route_one(self):
-        """消息入队、原消息与任务的映射以及接收完成标记一起提交。"""
+        """标准化、路由登记及接收完成状态在同一事务更新同一条消息。"""
         with self.store.transaction() as db:
-            self.sync_links(db)
-            # 每个聊天只比较最早的未处理消息。等待引用目标时保持本聊天顺序，其他聊天仍能投递。
+            # 每个聊天保留接收顺序。父消息仍在研判时，其他聊天可以继续推进。
             row = db.execute("""WITH heads AS (
-                SELECT rowid AS seq,message_id,payload,
-                       row_number() OVER (PARTITION BY json_extract(payload,'$.message.chat_id')
-                                          ORDER BY rowid) AS position
-                FROM feishu_incoming WHERE state='ready')
-                SELECT message_id,payload FROM heads h WHERE position=1 AND NOT EXISTS (
-                    SELECT 1 FROM feishu_sources f JOIN routing_inputs r
-                    ON r.chat_sid=f.chat_sid AND r.message_id=f.message_id
-                    WHERE f.message_id=json_extract(h.payload,'$.message.parent_id')
-                      AND f.chat_id=json_extract(h.payload,'$.message.chat_id') AND r.state='pending')
+                SELECT *,row_number() OVER (PARTITION BY chat_type,chat_id ORDER BY seq) AS position
+                FROM messages WHERE source='feishu' AND direction='in' AND state='ready' AND raw IS NOT NULL)
+                SELECT * FROM heads h WHERE position=1 AND NOT EXISTS (
+                    SELECT 1 FROM messages p WHERE p.source=h.source AND p.chat_type=h.chat_type
+                    AND p.chat_id=h.chat_id AND p.message_id=json_extract(h.raw,'$.message.parent_id')
+                    AND p.routing_state='pending')
                 ORDER BY seq LIMIT 1""").fetchone()
-            if not row:
+            if row is None:
                 return False
-            event = json.loads(row["payload"])
-            message = event["message"]
             try:
-                normalized = self.normalize(db, event)
+                normalized = self.normalize(db, json.loads(row["raw"]))
             except (ValueError, KeyError, TypeError):
-                # 在当前事务中将坏消息标记为 failed，通过日志记录格式错误，后续消息仍可继续接入。
-                db.execute("UPDATE feishu_incoming SET state='failed' WHERE message_id=?",
-                           (row["message_id"],))
+                db.execute("UPDATE messages SET state='failed' WHERE id=?", (row["id"],))
                 logger.warning("飞书消息 %s 格式无效，已保存失败标记", row["message_id"])
                 return True
             response = self.router.accept_message(db, normalized)
-            if "task_id" in response:
-                db.execute("INSERT INTO feishu_links VALUES(?,?,?)",
-                           (message["message_id"], message["chat_id"], response["task_id"]))
-            db.execute("UPDATE feishu_incoming SET state='done' WHERE message_id=?", (row["message_id"],))
             logger.info("飞书消息 %s 已处理，动作 %s", row["message_id"], response["action"])
             return True
 
-    @staticmethod
-    def sync_links(db):
-        """模型决定与退回重分配完成后，从路由事实更新飞书消息映射。"""
-        # 退回后可能以闲聊或澄清结束，届时没有新目标覆盖旧映射。只移除失去归属的入站消息映射。
-        db.execute("""DELETE FROM feishu_links WHERE message_id IN (
-                      SELECT f.message_id FROM feishu_sources f JOIN routing_inputs r
-                      ON r.chat_sid=f.chat_sid AND r.message_id=f.message_id
-                      WHERE r.state!='assigned' AND r.excluded!='[]')""")
-        db.execute("""INSERT INTO feishu_links(message_id,chat_id,task_id)
-                      SELECT r.message_id,f.chat_id,r.task_sid FROM routing_inputs r
-                      JOIN feishu_sources f ON f.message_id=r.message_id AND f.chat_sid=r.chat_sid
-                      WHERE r.state='assigned'
-                      ON CONFLICT(message_id) DO UPDATE SET task_id=excluded.task_id
-                      WHERE feishu_links.task_id!=excluded.task_id""")
-
     def normalize(self, db, event):
+        """引用归属直接查询原消息的 task_sid，机器人答复与入站消息采用同一方式。"""
         message = event["message"]
         text = json.loads(message["content"])["text"]
         mentions = message.get("mentions") or []
         addressed = any(item["id"].get("open_id") == self.api.bot_id for item in mentions)
         for item in mentions:
-            # 将飞书占位符恢复为模型可读的名称，是否触发任务使用机器人的 open_id 判定。
             text = text.replace(item["key"], "@" + item["name"])
-        link = db.execute(
-            "SELECT task_id FROM feishu_links WHERE message_id=? AND chat_id=?",
-            (message.get("parent_id"), message["chat_id"]),
+        chat_type = "direct" if message["chat_type"] == "p2p" else "group"
+        parent = db.execute(
+            """SELECT task_sid FROM messages WHERE source='feishu' AND chat_type=? AND chat_id=?
+               AND message_id=? AND state='done'""",
+            (chat_type, message["chat_id"], message.get("parent_id")),
         ).fetchone()
         return Message(
-            message_id=message["message_id"], chat_id=message["chat_id"],
-            chat_type="direct" if message["chat_type"] == "p2p" else "group",
+            message_id=message["message_id"], chat_id=message["chat_id"], chat_type=chat_type,
             sender_id=event["sender"]["sender_id"]["open_id"], text=text,
             source="feishu", at=datetime.fromtimestamp(int(message["create_time"]) / 1000, timezone.utc),
             meta={"parentId": message.get("parent_id"), "rootId": message.get("root_id"),
                   "threadId": message.get("thread_id")},
-            mentions_agent=addressed, reply_to_task_id=link[0] if link else None,
+            mentions_agent=addressed, reply_to_task_id=parent["task_sid"] if parent else None,
         ).model_dump(mode="json")
 
     def deliver_one(self):
-        # 仅对飞书来源的轮次交付最终事件。内部 API 和 SSE 使用同一份已提交结果。
+        """出站消息同时是投递队列。确认后补齐平台消息 ID，原文立即可供后续引用。"""
         with self.store.transaction() as db:
-            self.sync_links(db)
-            event = db.execute(
-                """SELECT e.id,e.kind,e.body,r.message_id FROM events e
-                   JOIN turns t ON t.id=json_extract(e.body,'$.turn_id')
-                   JOIN routing_inputs r ON r.id=json_extract(t.prompt,'$.trigger_id')
-                   JOIN feishu_sources f ON f.message_id=r.message_id AND f.chat_sid=r.chat_sid
-                   WHERE e.kind IN ('task.succeeded','task.failed')
-                     AND r.task_sid=t.sid AND r.task_sid=json_extract(e.body,'$.task_id')
-                     AND coalesce(json_extract(e.body,'$.result.silent'),0)=0
-                     AND NOT EXISTS(SELECT 1 FROM feishu_deliveries d WHERE d.event_id=e.id)
-                   UNION ALL
-                   SELECT e.id,e.kind,e.body,f.message_id FROM events e
-                   JOIN feishu_sources f ON f.chat_sid=e.sid AND f.message_id=json_extract(e.body,'$.message_id')
-                   WHERE e.kind='message.reply'
-                     AND NOT EXISTS(SELECT 1 FROM feishu_deliveries d WHERE d.event_id=e.id)
-                   ORDER BY e.id LIMIT 1"""
-            ).fetchone()
+            # raw 标明真实平台接入。HTTP 里复用同名消息 ID 的记录不会因此被发送到飞书。
+            event = db.execute("""
+                SELECT e.id AS event_id,e.kind,e.body,m.id AS origin_id FROM events e
+                JOIN turns t ON t.id=json_extract(e.body,'$.turn_id')
+                JOIN messages m ON m.id=json_extract(t.prompt,'$.trigger_id')
+                WHERE m.source='feishu' AND m.direction='in' AND m.raw IS NOT NULL
+                  AND e.kind IN ('task.succeeded','task.failed')
+                  AND m.task_sid=t.sid AND m.task_sid=json_extract(e.body,'$.task_id')
+                  AND coalesce(json_extract(e.body,'$.result.silent'),0)=0
+                  AND NOT EXISTS(SELECT 1 FROM messages d WHERE d.event_id=e.id)
+                UNION ALL
+                SELECT e.id,e.kind,e.body,m.id FROM events e JOIN messages m
+                  ON m.sid=e.sid AND m.message_id=json_extract(e.body,'$.message_id')
+                WHERE m.source='feishu' AND m.direction='in' AND m.raw IS NOT NULL
+                  AND e.kind='message.reply'
+                  AND NOT EXISTS(SELECT 1 FROM messages d WHERE d.event_id=e.id)
+                ORDER BY event_id LIMIT 1
+            """).fetchone()
             if event:
+                origin = db.execute("SELECT * FROM messages WHERE id=?", (event["origin_id"],)).fetchone()
                 data = json.loads(event["body"])
                 if event["kind"] == "message.reply":
                     text = data["text"]
@@ -185,60 +143,47 @@ class FeishuGateway:
                     text = data["result"]["reply"]
                 else:
                     text = "任务执行失败，请稍后重试。"
+                original = json.loads(origin["payload"])
+                payload = {
+                    "message_id": None, "source": "feishu", "chat_type": origin["chat_type"],
+                    "chat_id": origin["chat_id"], "sender_id": self.api.bot_id, "text": text,
+                    "meta": {"parentId": origin["message_id"],
+                             "rootId": original["meta"]["rootId"] or origin["message_id"],
+                             "threadId": original["meta"]["threadId"]},
+                }
                 db.execute(
-                    "INSERT INTO feishu_deliveries(event_id,request_id,reply_to,text) VALUES(?,?,?,?)",
-                    (event["id"], str(uuid.uuid4()), event["message_id"], text),
+                    """INSERT INTO messages(id,sid,source,chat_type,chat_id,direction,payload,at,event_id,task_sid)
+                       VALUES(?,?,'feishu',?,?,'out',?,?,?,?)""",
+                    (str(uuid.uuid4()), origin["sid"], origin["chat_type"], origin["chat_id"],
+                     pack(payload), message_time(None), event["event_id"], origin["task_sid"]),
                 )
-            # 领取与重领都递增代次，网络请求放在事务外，迟到响应不能覆盖新投递者。
             now = time.time()
-            row = db.execute(
-                """UPDATE feishu_deliveries SET state='running',epoch=epoch+1,until=?
-                   WHERE event_id=(SELECT event_id FROM feishu_deliveries
-                     WHERE state IN ('ready','running') AND until<=? ORDER BY event_id LIMIT 1)
-                   RETURNING *""", (now + 60, now)
-            ).fetchone()
-        if not row:
+            row = db.execute("""UPDATE messages SET state='running',epoch=epoch+1,until=?
+                WHERE seq=(SELECT seq FROM messages WHERE direction='out' AND source='feishu'
+                           AND state IN ('ready','running') AND until<=? ORDER BY seq LIMIT 1)
+                RETURNING *""", (now + 60, now)).fetchone()
+        if row is None:
             return False
+        payload = json.loads(row["payload"])
         try:
-            message_id = self.api.reply(row["reply_to"], row["text"], row["request_id"])
+            message_id = self.api.reply(payload["meta"]["parentId"], payload["text"], row["id"])
         except Exception as exc:
-            # 失败信息只记录异常类型，避免把网络认证头或原始服务响应带到日志里。
+            # 网络失败保留同一条记录和 UUID，重试不会产生新的发送意图。
             with self.store.transaction() as db:
-                db.execute(
-                    """UPDATE feishu_deliveries SET state='ready',until=?,error=?
-                       WHERE event_id=? AND epoch=? AND state='running'""",
-                    (time.time() + min(2 ** min(row["epoch"], 6), 60), type(exc).__name__, row["event_id"], row["epoch"]),
-                )
+                db.execute("""UPDATE messages SET state='ready',until=?,error=?
+                    WHERE id=? AND epoch=? AND state='running'""",
+                    (time.time() + min(2 ** min(row["epoch"], 6), 60), type(exc).__name__, row["id"], row["epoch"]))
             logger.warning("飞书回复暂未送达，事件 %s，%s", row["event_id"], type(exc).__name__)
             return False
         with self.store.transaction() as db:
-            changed = db.execute(
-                """UPDATE feishu_deliveries SET state='done',message_id=?,error=NULL
-                   WHERE event_id=? AND epoch=? AND state='running' AND until>?""",
-                (message_id, row["event_id"], row["epoch"], time.time()),
-            ).rowcount
-            if changed:
-                # 已发送的机器人回复也是可引用的原文，与确认标记在同一事务写入。
-                source = db.execute("""SELECT f.chat_sid,f.chat_id,c.chat_type FROM feishu_sources f
-                                       JOIN conversations c ON c.sid=f.chat_sid WHERE f.message_id=?""",
-                                    (row["reply_to"],)).fetchone()
-                parent = read_message(db, source["chat_sid"], row["reply_to"], "feishu")
-                at = message_time(None)
-                # 出站回复允许长于用户入站文本，内容沿用已持久化的投递正文。
-                outgoing = {"message_id": message_id, "chat_type": source["chat_type"],
-                            "chat_id": source["chat_id"], "sender_id": self.api.bot_id,
-                            "source": "feishu", "at": at, "text": row["text"],
-                            "meta": {"parentId": row["reply_to"],
-                                     "rootId": parent["meta"]["rootId"] or row["reply_to"],
-                                     "threadId": parent["meta"]["threadId"]}}
-                db.execute("""INSERT OR IGNORE INTO chat_messages(sid,message_id,source,at,payload,response)
-                              VALUES(?,?,?,?,?,?)""", (source["chat_sid"], message_id, "feishu", at,
-                              pack(outgoing), pack({"action": "sent", "event_id": row["event_id"]})))
-                # 回复机器人的答复时，也能定位到原任务。此映射与交付完成标记共同持久化。
-                original = db.execute("SELECT chat_id,task_id FROM feishu_links WHERE message_id=?", (row["reply_to"],)).fetchone()
-                if original:
-                    db.execute("INSERT OR IGNORE INTO feishu_links VALUES(?,?,?)", (message_id, *original))
-                logger.info("飞书回复已送达，事件 %s", row["event_id"])
+            # 取回复时的最新归属，任务退回再分配后，引用这份答复也会交到正确任务。
+            parent = db.execute("""SELECT task_sid FROM messages WHERE source='feishu'
+                AND chat_type=? AND chat_id=? AND message_id=?""",
+                (row["chat_type"], row["chat_id"], payload["meta"]["parentId"])).fetchone()
+            db.execute("""UPDATE messages SET state='done',message_id=?,error=NULL,
+                payload=json_set(payload,'$.message_id',?),task_sid=?
+                WHERE id=? AND epoch=? AND state='running' AND until>?""",
+                (message_id, message_id, parent["task_sid"], row["id"], row["epoch"], time.time()))
         return True
 
     def process(self, stopping):

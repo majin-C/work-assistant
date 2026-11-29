@@ -139,10 +139,9 @@ class Turn:
                 return json.loads(old["value"])
             job_id = uuid.uuid4().hex
             db.execute(
-                "INSERT INTO jobs(id,turn,key,name,args,policy,state) VALUES(?,?,?,?,?,?,'ready')",
-                (job_id, self.id, key, name, pack(args), replay),
+                "INSERT INTO jobs(id,turn,key,name,args,policy,state,background,notify) VALUES(?,?,?,?,?,?,'ready',1,?)",
+                (job_id, self.id, key, name, pack(args), replay, int(notify)),
             )
-            db.execute("INSERT INTO background_jobs(job_id,sid,notify) VALUES(?,?,?)", (job_id, self.session_id, int(notify)))
             value = {"job_id": job_id, "state": "ready"}
             self._done(db, key, value)
             return value
@@ -311,13 +310,13 @@ def finish_job(lease, result, error=None):
     row = lease.row
     with lease.write() as db:
         state = "failed" if error else "done"
-        db.execute("UPDATE jobs SET state=? WHERE id=?", (state, row["id"]))
-        db.execute("INSERT INTO job_outputs VALUES(?,?,?)", (row["id"], pack(result), error))
-        background = db.execute("SELECT sid FROM background_jobs WHERE job_id=?", (row["id"],)).fetchone()
-        if background:
+        # 结果、错误和通知状态与作业本身一起保存，认领代次保护整个结算。
+        db.execute("UPDATE jobs SET state=?,result=?,error=? WHERE id=?", (state, pack(result), error, row["id"]))
+        if row["background"]:
             # 后台步骤已在启动时完成，保留其中的 Job ID。完成通知排到同 Session 后续轮。
             lease.store.notify_job(db, row["id"])
-            lease.store.event(db, background["sid"], "job." + state, {"job": row["id"], "turn": row["turn"]})
+            sid = db.execute("SELECT sid FROM turns WHERE id=?", (row["turn"],)).fetchone()[0]
+            lease.store.event(db, sid, "job." + state, {"job": row["id"], "turn": row["turn"]})
             return
         db.execute(
             "UPDATE steps SET state=?,value=? WHERE turn=? AND key=?",

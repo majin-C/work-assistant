@@ -150,7 +150,7 @@ def test_worker_cannot_hand_back_origin_or_an_input_after_starting_its_job(tmp_p
     # 检查拒绝没有先撤走所有权或发布重排事件，已经登记的同一个 Job 仍然可领取。
     assert store.claim("turns", 30, queue="router") is None
     with store.connection() as db:
-        assert [tuple(row) for row in db.execute("SELECT DISTINCT state,task_sid,excluded FROM routing_inputs")] == [
+        assert [tuple(row) for row in db.execute("SELECT DISTINCT routing_state,task_sid,excluded FROM messages")] == [
             ("assigned", target, "[]")]
         assert db.execute("SELECT count(*) FROM events WHERE kind='message.handback'").fetchone()[0] == 0
         assert db.execute("SELECT state FROM jobs WHERE turn=?", (later.ctx.id,)).fetchone()[0] == "ready"
@@ -226,8 +226,11 @@ def test_worker_can_use_thread_id_from_model_input_to_receive_future_group_notes
     def model(messages, **options):
         if options.get("schema"):
             return {"belongs": True, "reason": "询问本次会议"}
-        context = json.loads(messages[1]["content"])
-        if len(messages) == 2:
+        # 真实 Pi 会话保留旧轮次，选择最后一个任务输入而非固定 messages[1]。
+        context = next(json.loads(item["content"]) for item in reversed(messages)
+                       if item["role"] == "user" and isinstance(item["content"], str)
+                       and "ticket_id" in json.loads(item["content"]))
+        if messages[-1]["role"] == "user":
             contexts.append(context)
             if context["message"]["message_id"] == "follow":
                 return {"role": "assistant", "content": "", "tool_calls": [{"id": "subscribe", "type": "function",
@@ -305,9 +308,9 @@ def test_batch_refuses_foreign_trigger_without_discarding_valid_siblings(tmp_pat
     ])["results"]
     assert "ticket_id" in batch[0] and "refused" in batch[1] and batch[2]["decision"] == "ignore"
     with store.connection() as db:
-        states = dict(db.execute("SELECT id,state FROM routing_inputs"))
+        states = dict(db.execute("SELECT id,routing_state FROM messages"))
         assert states == {original: "assigned", extra: "ignored", foreign: "pending"}
-        assert db.execute("SELECT count(*) FROM task_details").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM sessions WHERE role='worker' AND parent IS NOT NULL").fetchone()[0] == 1
 
 
 def test_router_notes_status_and_retry_reach_the_correct_worker(tmp_path, monkeypatch):
@@ -369,7 +372,7 @@ def test_invalid_tool_request_returns_error_without_side_effect(tmp_path, name, 
     assert invoke(box, "invalid", name, **args)["error"]
     with store.connection() as db:
         assert db.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
-        assert db.execute("SELECT task_sid FROM routing_inputs").fetchone()[0] == box.ctx.session_id
+        assert db.execute("SELECT task_sid FROM messages").fetchone()[0] == box.ctx.session_id
 
 
 @pytest.mark.skipif(os.getenv("SUPERAGENT_TEST_DOCKER") != "1", reason="需要正在运行的 Docker Linux 引擎")

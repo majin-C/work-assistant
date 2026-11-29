@@ -3,7 +3,7 @@
 import json
 
 from .agent_tools import Toolbox
-from .llm import run_loop
+from .pi_harness import run_loop
 
 
 INSTRUCTION = """你是当前任务的 Worker。original_request 是固定的任务范围，当前用户消息与 task_history 用来继续该任务。
@@ -39,14 +39,14 @@ def run_turn(ctx):
 
     def context(db):
         original = ctx.initial_prompt()
-        history = [{"message": prompt["message"], "result": result} for prompt, result in ctx.history()[-5:]]
-        notes = [row[0] for row in db.execute("SELECT text FROM task_notes WHERE sid=? ORDER BY id", (ctx.session_id,))]
+        notes = json.loads(db.execute("SELECT notes FROM sessions WHERE id=?", (ctx.session_id,)).fetchone()[0])
         # 订阅工具使用聊天的内部 ID。只向 Worker 提供所属聊天的 ID，不扩展它的读取权限。
         return {"ticket_id": ctx.session_id, "thread": toolbox.coordinator.chat_sid,
                 "trigger_id": ctx.prompt.get("trigger_id"),
                 "original_request": original["message"], "message": ctx.prompt["message"],
                 "replies_to": ctx.prompt.get("replies_to"),
-                "group_history": original["group_history"], "task_history": history,
+                # 完整模型轨迹由 Pi 会话上下文管理，不再重复拼接最近五轮业务结果。
+                "group_history": original["group_history"],
                 "segments": ctx.prompt.get("segments"), "notes": notes, "job_notification": notification}
 
     frozen = ctx.atomic("worker.context", ctx.prompt, context)

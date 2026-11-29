@@ -24,11 +24,11 @@ python-SuperAgent/
 
 ## 启动聊天演示
 
-在 Windows PowerShell 中进入项目根目录。需要 Python 3.11+、SQLite 3.35+、Docker Linux 引擎和 DeepSeek API 密钥。先安装项目并创建本机配置。编辑 `.env`，填写 `DEEPSEEK_API_KEY`，启用飞书时再填写其两项应用凭证。
+在 Windows PowerShell 中进入项目根目录。需要 Python 3.11+、SQLite 3.35+、Docker Linux 引擎和 DeepSeek API 密钥。同级目录须保留 `pi-mono-python-main` 源码，安装会直接引用其中的 `pi-agent` 和 `pi-ai`。先安装项目并创建本机配置。编辑 `.env`，填写 `DEEPSEEK_API_KEY`，启用飞书时再填写其两项应用凭证。
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install ".[test]"
+.\.venv\Scripts\python.exe -m pip install -r requirements-local.txt
 if (-not (Test-Path -LiteralPath '.env')) {
     Copy-Item -LiteralPath '.env.example' -Destination '.env'
 }
@@ -61,7 +61,11 @@ curl.exe -N "$api/conversations/group/demo/events"
 
 群聊触发时固定最近 10 条同群消息。`segments` 可传 1 至 16 个字符串，每个最多 16,384 字符。`analyze_text` 每段容器限制为 0.5 CPU、128 MiB 内存和 16 个进程，容器内执行上限 8 秒。
 
-聊天消息表 `chat_messages` 包含 `seq`、`sid`、`message_id`、`source`、`at`、`payload` 和 `response`。`source` 为 local 或 feishu，`at` 为统一 UTC 时间。完整消息 JSON 保存在 `payload`，其中 `meta.parentId`、`meta.rootId`、`meta.threadId` 保留直接引用、根消息和话题线程关系。未提供平台时间的本地请求在首次入库时生成接收时间，重复投递复用原记录。
+数据库使用 `sessions`、`messages`、`turns`、`inbox`、`steps`、`jobs`、`events`、`agent_contexts` 八张表。会话身份、角色、任务说明、备注及群聊订阅保存在 `sessions`。工具执行结果和后台通知状态保存在 `jobs`。Pi 的模型上下文保存在 `agent_contexts`，每个 Session 独立恢复。完整字段与数据流见 [数据库结构](docs/architecture.md#持久状态)。
+
+Router 和 Worker 的模型与工具循环由本地 Python Pi 的 `run_agent_loop` 执行。上下文超过服务采用的 128k 预算减去 16384 token 余量时，使用 Pi compaction 生成历史摘要并保留约 20000 token 的近期内容。token 数由 Pi 估算。压缩结果本身也保存为可重放步骤；摘要失败会结束当前轮次并保留旧会话上下文。会话备注仍由业务工具维护，当前没有向量检索或跨会话长期记忆。[Pi 接入和恢复边界](docs/pi-harness.md)
+
+所有聊天消息统一存入 `messages`。入站记录先保存原始事件 `raw`，标准化后在同一行补齐 `sid`、`payload`、UTC 时间 `at`、回执 `response` 和 `routing_state`。`source` 为 local 或 feishu，`payload.meta` 保留 `parentId`、`rootId`、`threadId`。出站消息也在此表排队，使用稳定内部 ID 作为发送 UUID，发送确认后补齐平台 `message_id`。消息到任务的关联直接保存在 `task_sid`。
 
 HTTP 请求可以携带 `meta`，例如 `"meta": {"parentId": "msg_100"}`。Router 和 Worker 收到的 `replies_to` 含原消息摘要和 `trigger/<id>/parent` 读取地址。原文超过最近 10 条历史时仍能按 ID 读取。同样支持 `/root` 和 `/thread`，读取范围限定为当前聊天和消息来源。平台消息尚未收录时返回 unavailable。飞书接入保存原生引用 ID，并在答复发送成功后保存机器人消息，供后续引用。
 
