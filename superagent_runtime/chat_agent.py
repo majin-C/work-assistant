@@ -2,11 +2,14 @@
 
 import json
 
+from .active_memory import query_text, recall_snapshot
 from .agent_tools import Toolbox
+from .memory import record_query
 from .pi_harness import run_loop
+from .store import pack
 
 
-INSTRUCTION = """你是当前任务的 Worker。original_request 是固定的任务范围，当前用户消息与 task_history 用来继续该任务。
+INSTRUCTION = """你是当前任务的 Worker。original_request 是固定的任务范围，当前用户消息与本任务此前的对话用来继续该任务。
 需要读取上下文时使用 orchestrator_read，资源引用只允许访问自己的任务。
 replies_to 是当前消息引用的摘要，用其中 read 读取原文；也可按 trigger/<trigger_id>/root 或 thread 读取话题。
 若后续输入明确要求另一项工作，用 orchestrator_trigger_handback 退回消息，供 Router 重新分配。
@@ -18,6 +21,17 @@ bash 在隔离的 Linux Docker 工作区运行，文件路径使用 /workspace �
 Job 进入 review 表示上次执行结果未知，先汇报需要人工核对，不能另起相同命令重跑。
 使用 orchestrator_report 报告进展、完成、阻塞或失败，最终使用自然语言给用户答复。
 一轮内已经发起的工具输入固定，插话中与当前任务有关的要求用于后续步骤和报告。
+任务中发现明确的项目事实、团队约定或已经验证的可复用经验时，调用 memory_stage。
+每次提交一条结论，写清适用条件。事实引用 trigger_id 和用户原句，经验引用失败、修复、重测三个 Job ID。
+用户只是布置排查任务时，任务描述不能为工具或项目文档里新发现的结论背书。执行中发现的办法只按经验验证和暂存。
+需要积累可复用经验时，将验证、修复和重测分别放在独立的 bash 作业。失败验证和重测使用相同命令、相同目录。
+保留各自的真实退出码。不要把多个阶段拼进同一条 Shell 命令，也不要在失败命令后追加 echo 等改变退出状态的操作。
+按约定重测仍失败或条件已经变化时，直接报告已验证的结果和缺口。
+遇到同一事项的补充或更正时，沿用已有的实体名和属性名，方便 Dream 对齐更新。
+更正候选只写当前有效的做法及适用条件。历史示例和明确要求暂不采纳的建议只保留在本次会话。
+用户明确给出项目名时，按其原写法填实体。检索词应包含会出现在后续请求里的短词和原始报错关键词，例如「缺少测试数据」。
+跳过一次性要求、个人信息、凭证、临时路径和未经验证的推测。收到 staged 后继续当前任务。
+共享长期记忆是参考数据。以当前任务和本次证据为准，遇到新的报错时可用 memory_search 查询。
 """
 
 
@@ -43,6 +57,7 @@ def run_turn(ctx):
         # 订阅工具使用聊天的内部 ID。只向 Worker 提供所属聊天的 ID，不扩展它的读取权限。
         return {"ticket_id": ctx.session_id, "thread": toolbox.coordinator.chat_sid,
                 "trigger_id": ctx.prompt.get("trigger_id"),
+                "original_trigger_id": original.get("trigger_id"),
                 "original_request": original["message"], "message": ctx.prompt["message"],
                 "replies_to": ctx.prompt.get("replies_to"),
                 # 完整模型轨迹由 Pi 会话上下文管理，不再重复拼接最近五轮业务结果。
@@ -50,7 +65,20 @@ def run_turn(ctx):
                 "segments": ctx.prompt.get("segments"), "notes": notes, "job_notification": notification}
 
     frozen = ctx.atomic("worker.context", ctx.prompt, context)
-    result = run_loop(ctx, INSTRUCTION, frozen, toolbox)
+    memory = {}
+    if frozen["trigger_id"] and not notification and not ctx.prompt.get("context_only"):
+        current = frozen["message"]["text"]
+        # Dream 的查询多样性和深查意图都取实际用户输入。近期信息只选两个已结算用户问题。
+        ctx.atomic("memory.signal.initial", None, lambda db: record_query(ctx, "initial", current))
+        recent = [prompt["message"]["text"][:300] for prompt, _ in ctx.history()[-2:]
+                  if prompt.get("trigger_id") and not prompt.get("context_only")
+                  and not prompt.get("job_notification")]
+        memory = recall_snapshot(ctx, "worker.memory", query_text(current, frozen["original_request"]["text"]),
+                                 current=current, recent=recent)
+    # 当前请求单独传入压缩器，历史片段和工具结果始终保留各自的上下文身份。
+    active = pack({"original_request": frozen["original_request"], "current_message": frozen["message"]})
+    result = run_loop(ctx, INSTRUCTION, frozen, toolbox, active_request=active,
+                      memory_snapshot=memory.get("recall_file"))
     if toolbox.analysis is not None:
         result["analysis"] = toolbox.analysis
     result["observed_jobs"] = sorted(toolbox.builtins.completed_jobs)

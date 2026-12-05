@@ -223,6 +223,11 @@ def test_real_http_reconnect(tmp_path):
             post({**message, "chat_id": "another", "reply_to_task_id": assigned["ticket_id"]})
         assert unknown.value.code == 404
 
+        snapshot_path = base + f"/conversations/direct/room/demo/tasks/{assigned['ticket_id']}/snapshot"
+        with urllib.request.urlopen(snapshot_path, timeout=4) as response:
+            snapshot = json.load(response)
+        assert snapshot["state"] == "ready" and snapshot["current_turn"]["turn_id"] == assigned["turn_id"]
+
         # 客户端断线后关掉 Router，Worker 仍把状态和结果提交到同一数据库。
         first = read(path + "?after=0", 1)
         stop(proc)
@@ -236,5 +241,11 @@ def test_real_http_reconnect(tmp_path):
         assert wait(ready) == reply
         expected = [item["id"] for item in events]
         assert first + read(path + "?after=bad", len(expected) - 1, header=first[-1]) == expected
+        # 新客户端先拿排队快照，只补读之后的两个 SSE 状态变更；重查快照可以直接拿到结算结果。
+        assert read(path, 2, header=snapshot["event_cursor"]) == expected[-2:]
+        with urllib.request.urlopen(snapshot_path, timeout=4) as response:
+            completed = json.load(response)
+        assert completed["state"] == "done" and completed["current_turn"] is None
+        assert completed["last_result"]["reply"] == "ok" and completed["event_cursor"] == str(expected[-1])
     finally:
         stop(proc)

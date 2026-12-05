@@ -64,7 +64,39 @@ curl.exe -N "$api/conversations/group/demo/events"
 
 数据库使用 `sessions`、`messages`、`turns`、`inbox`、`steps`、`jobs`、`events`、`agent_contexts` 八张表。会话身份、角色、任务说明、备注及群聊订阅保存在 `sessions`。工具执行结果和后台通知状态保存在 `jobs`。Pi 的模型上下文保存在 `agent_contexts`，每个 Session 独立恢复。完整字段与数据流见 [数据库结构](docs/architecture.md#持久状态)。
 
-Router 和 Worker 的模型与工具循环由本地 Python Pi 的 `run_agent_loop` 执行。上下文超过服务采用的 128k 预算减去 16384 token 余量时，使用 Pi compaction 生成历史摘要并保留约 20000 token 的近期内容。token 数由 Pi 估算。压缩结果本身也保存为可重放步骤；摘要失败会结束当前轮次并保留旧会话上下文。会话备注仍由业务工具维护，当前没有向量检索或跨会话长期记忆。[Pi 接入和恢复边界](docs/pi-harness.md)
+### 跨任务长期记忆
+
+从项目根目录启动时，所有任务共享 `memory/MEMORY.md`。候选、整理计划和召回快照也保存为本机 Markdown，分别位于 `memory/candidates/`、`memory/dream/` 和 `memory/recall/`。`--db` 选择运行数据库。项目记忆目录由启动工作目录确定。
+
+Worker 在执行中用 `memory_stage` 暂存有原始证据的项目事实、团队约定和已验证经验。后台 Dream 负责复核、去重与更新。`demo` 每天按服务主机本地时间 03:00 排入一次整理任务，服务当天稍后启动时补排。也可在本地聊天或飞书发送 `/dream`，立即创建一条独立的整理任务，在发起的聊天里查看结果。单独启动各角色时，可以用与 `demo` 同样的 `--db` 参数运行 `superagent dream`，并保持相同的启动目录。
+
+Dream 首次收集候选时，为每个来源 Worker 固定最新已结算轮次。它在只读分支里从头复核该任务的用户消息、已接收的插话、助手回答、工具调用和原始结果，包括曾被上下文压缩移走的记录。引文用于定位证据，后续已结算的补充、撤回和更正也参与判断。长会话按顺序逐页阅读，携带证据笔记直到最后一页再决定是否发布。Dream 重启后沿用同一分支点，之后结算的轮次留给下一次整理。复核结果保存在 Dream 自己的整理记录中。
+
+通过任务归属判断后，Worker 在每个用户轮次首次执行请求前查询正式 Markdown。触发词和 SQLite FTS5 形成词法分，嵌入端点的余弦相似度形成向量分。综合分取两者的平均值。综合分达到 0.65 或向量达到开发集校准阈值的适用条目，按综合分注入最多 8 条、合计 1,600 字符。明确作废的结论、明确仅适用于其他环境的条目会被跳过。
+
+快速召回缺少强命中且当前输入有回忆意图时，最多等待 8 秒执行只读深查。子 Agent 通过检索和原文读取核对版本与适用条件。有可读取来源的短摘要才会注入。Worker 遇到新报错也可主动调用 `memory_search`。
+
+从项目根目录加载 `.env`。设置 `MEMORY_EMBEDDING_BASE_URL`、`MEMORY_EMBEDDING_MODEL`、`MEMORY_EMBEDDING_MODEL_REVISION` 和 `MEMORY_EMBEDDING_CALIBRATION`。校准路径指向评测生成的 JSON，模型和版本须与报告一致。远程端点另外需要 HTTPS 和 `MEMORY_EMBEDDING_API_KEY`。向量索引只读取已发布条目，并按项目、端点、模型版本、条目 ID 与正文重建。项目依赖使用 Python SQLite FTS5、openai SDK 和 regex。
+
+快照以 Markdown 冻结实际注入内容和条目版本。得分、候选、状态和耗时留在首行注释，Pi 只把正文交给模型。配置缺失、服务异常或预算用尽时，Worker 继续处理用户请求，快照保留原因。运行库中的记忆检查点保存文件引用和状态。数据、校准、对照以及复算说明见 [长期记忆评测](evals/memory/README.md)。
+
+候选第一次验证通过后进入短期记忆。Worker 的自动召回和主动检索会另行匹配候选，并将命中写到 `memory/signals/`。Worker 看到的记忆正文仍来自正式条目。Dream 只采纳已完成交互轮次的命中，同一用户消息的多次工具调用合计一次，同一问题的多次请求只算一个不同查询。模型提交给 `memory_stage` 的结构化输入保存在 `memory/requests/`，Pi 模型和工具检查点以文件引用重放。SQLite 仍保存原始聊天、普通回复和作业结果，其中可能出现相同文字。
+
+每次有候选的整理依次执行三个有独立检查点的阶段，报告位于 `memory/dream/<任务ID>/`。
+
+| 阶段 | 处理方式 | 报告 |
+| --- | --- | --- |
+| Light | 复核用户原话或失败、修复、重测作业。归并同一事项和结论的证据，按用户请求去重检索信号。 | `light.md` |
+| REM | 按实体、属性和关键词统计至少两个独立来源支持的重复主题，保留前十个。 | `rem.md` |
+| Deep | 复核用户原话支持的候选，以及信号达标后按分数排在前十的执行经验。按证据时间在来源会话的只读分支逐条审核新增、合并、替换或暂缓。 | `plan.md` |
+
+用户原话支持的项目事实和团队约定，在来源轮次结算后即可由下一次 Dream 复核。单条有效原话即可进入复核，历史原话也可作为证据。Dream 仍会核对适用条件、后续更正，以及是否适合跨任务共享。
+
+执行经验须有至少 **3 个信号**和 **3 个不同的用户查询**。每次从信号达标的经验中按分数选前十条进入复核，定时和手动整理使用相同规则。分数用于排序，信号较早或分数较低的候选排进前十时也能接受复核。相关性、频率、查询多样性、新鲜度、重复出现程度和概念丰富度的权重分别为 0.30、0.24、0.15、0.15、0.10、0.06，新鲜度半衰期为 14 天。SuperAgent 用已核验的原始证据、关键词命中质量和重复主题提供本地信号，重复运行 Dream 本身不增加信号。每条候选的来源、分项得分和决定都可在 `plan.md` 中查看。[上游评分实现](https://github.com/openclaw/openclaw/blob/bd270854eac071db992bf58c091bacc2b5024777/extensions/memory-core/src/short-term-promotion.ts)
+
+合并保留原条目和双方证据。更正必须匹配当前条目 ID 和版本，并且来源时间更新。消息入库与作业完成使用宿主时间，即使更换 `--db` 也能比较先后。现有候选仍须在能核实其原始证据的运行库中整理。正式文件的预算为 10,000 字符，超出预算的候选继续暂存。多个运行库共用目录时，由 `filelock` 串行执行发布，改写前版本保存在 `before.md`。
+
+Router 和 Worker 的模型与工具循环由本地 Python Pi 的 `run_agent_loop` 执行。上下文按 learn-claude-code s08 的顺序整理，先转存大工具结果，再归档旧消息、缩短旧工具结果，超过 50000 字符时生成摘要。原文保存在各 Session 工作区，可用 `read` 读取。两个角色都提供手动 `compact` 工具，模型明确拒绝上下文长度时额外压缩补救一次。当前请求、摘要及归档路径都进入可重放检查点，摘要失败保留旧会话上下文。[压缩规则与恢复边界](docs/pi-harness.md)
 
 所有聊天消息统一存入 `messages`。入站记录先保存原始事件 `raw`，标准化后在同一行补齐 `sid`、`payload`、UTC 时间 `at`、回执 `response` 和 `routing_state`。`source` 为 local 或 feishu，`payload.meta` 保留 `parentId`、`rootId`、`threadId`。出站消息也在此表排队，使用稳定内部 ID 作为发送 UUID，发送确认后补齐平台 `message_id`。消息到任务的关联直接保存在 `task_sid`。
 
@@ -73,6 +105,15 @@ HTTP 请求可以携带 `meta`，例如 `"meta": {"parentId": "msg_100"}`。Rout
 文件工具使用数据库旁的 `workspaces/<session_id>`。`bash` 在独立 Linux Docker 容器中执行，只挂载该 Session 的目录到 `/workspace`，以非 root 身份运行，禁网、根文件系统只读，限制 0.5 CPU、128 MiB 内存及 32 个进程。命令最长 300 秒；前台最多等待 5 秒，未完成则返回后台 Job ID。后台完成通知持久化进入原 Session。Shell 执行结果未知时进入 `review`，需要核实后显式确认。
 
 `task.succeeded` 的 `result.reply` 是模型答复，统计任务还返回 `result.analysis`。断线后用 `curl.exe -N -H "Last-Event-ID: 5" "$api/conversations/group/demo/events"` 从事件 `5` 之后重放。也可使用 `?after=5`，请求头优先。客户端可按事件 ID 去重。
+
+首次打开单个任务，或重连时已丢失本地任务状态，可先读取快照，再用返回的 `event_cursor` 连接同一聊天的 SSE。`$taskId` 使用 `message.routed` 中的 `ticket_id`。
+
+```powershell
+$snapshot = Invoke-RestMethod "$api/conversations/group/demo/tasks/$taskId/snapshot"
+curl.exe -N -H "Last-Event-ID: $($snapshot.event_cursor)" "$api/conversations/group/demo/events"
+```
+
+快照包含任务的队首轮次、其后的排队数、等待或核对原因、仍未结算的作业以及最近一次可见结果。作业状态和进度按快照读取时为准。状态和游标在同一 SQLite 读事务中取得。SSE 仍按聊天会话发送任务生命周期和进度事件；单任务视图关注其中对应 `task_id` 的事件，聊天历史视图继续使用自己的已处理游标。模型逐 token 输出和内部步骤由各自的执行边界管理，当前 SSE 公开的是已提交事件。
 
 ## 接入真实飞书
 

@@ -3,10 +3,15 @@
 import os
 import time
 
-from openai import APIConnectionError, APIError, APIStatusError, OpenAI
+from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, OpenAI
 
-def request(messages, *, tools=None, schema=None, max_tokens=4096):
-    """一次传输最多重试一次；Pi 可为摘要请求指定更小的输出预算。"""
+
+class ContextTooLong(RuntimeError):
+    """模型明确拒绝了上下文长度，Agent 可在持久化补救后重试一次。"""
+
+
+def request(messages, *, tools=None, schema=None, max_tokens=4096, timeout=None, on_usage=None):
+    """普通执行最多重试一次。限时深查交由调用方计算剩余预算，单次传输不重试。"""
     key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not key:
         raise RuntimeError("缺少 DEEPSEEK_API_KEY")
@@ -16,10 +21,14 @@ def request(messages, *, tools=None, schema=None, max_tokens=4096):
         parameters["response_format"] = {"type": "json_object"}
     elif tools:
         parameters["tools"] = tools
-    with OpenAI(api_key=key, base_url="https://api.deepseek.com", timeout=60, max_retries=0) as client:
-        for attempt in range(2):
+    attempts = 2 if timeout is None else 1
+    with OpenAI(api_key=key, base_url="https://api.deepseek.com",
+                timeout=60 if timeout is None else timeout, max_retries=0) as client:
+        for attempt in range(attempts):
             try:
                 response = client.chat.completions.create(**parameters)
+                if on_usage is not None:
+                    on_usage(getattr(response, "usage", None))
                 if not response.choices or response.choices[0].finish_reason not in ("stop", "tool_calls"):
                     raise ValueError("模型未完成回复")
                 message = response.choices[0].message
@@ -37,13 +46,23 @@ def request(messages, *, tools=None, schema=None, max_tokens=4096):
             except ValueError:
                 failure = "DeepSeek 未返回有效结构化结果"
             except APIStatusError as exc:
+                # 只把已知的上下文长度拒绝分类，服务端原始响应仍不会写入公开错误。
+                if exc.status_code in (400, 413) and any(marker in str(exc.body).lower() for marker in (
+                    "prompt_too_long", "prompt is too long", "too many tokens",
+                    "context_length_exceeded", "maximum context length",
+                )):
+                    raise ContextTooLong("DeepSeek 拒绝了过长的请求上下文") from None
                 failure = f"DeepSeek 请求失败（HTTP {exc.status_code}）"
                 if exc.status_code not in (408, 429) and not 500 <= exc.status_code < 600:
                     raise RuntimeError(failure) from None
+            except APITimeoutError:
+                if timeout is not None:
+                    raise TimeoutError from None
+                failure = "DeepSeek 连接失败或超时"
             except APIConnectionError:
                 failure = "DeepSeek 连接失败或超时"
             except APIError:
                 raise RuntimeError("DeepSeek 调用失败") from None
-            if attempt == 0:
+            if attempt + 1 < attempts:
                 time.sleep(0.5)
     raise RuntimeError(failure)

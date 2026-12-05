@@ -283,6 +283,16 @@ def finish_turn(ctx, value, error=None):
             "turn.failed" if error else "turn.done",
             {"turn": ctx.id, "error": error, "result": value},
         )
+        if error:
+            # 只结算仍归本轮研判的入站消息。已经分派或重排到其他轮次的消息保留其决定。
+            origin = db.execute("""UPDATE messages SET routing_state='review'
+                                   WHERE router_turn=? AND routing_state='pending'
+                                   RETURNING id,source,raw IS NOT NULL AS platform""", (ctx.id,)).fetchone()
+            if origin:
+                ctx.store.event(db, ctx.session_id, "message.review", {"trigger_id": origin["id"], "reason": "路由失败"})
+                if origin["source"] == "feishu" and origin["platform"]:
+                    ctx.store.event(db, ctx.session_id, "message.reply",
+                                    {"trigger_id": origin["id"], "text": "这条消息路由失败，请重发或引用目标任务。"})
         # 最终结果与轮次状态一起提交，SSE 回放和故障接管都看到同一条结果。
         transferred = isinstance(value, dict) and value.get("handed_back")
         ctx.store.task_event(
@@ -321,7 +331,8 @@ def finish_job(lease, result, error=None):
             # 后台步骤已在启动时完成，保留其中的 Job ID。完成通知排到同 Session 后续轮。
             lease.store.notify_job(db, row["id"])
             sid = db.execute("SELECT sid FROM turns WHERE id=?", (row["turn"],)).fetchone()[0]
-            lease.store.event(db, sid, "job." + state, {"job": row["id"], "turn": row["turn"]})
+            lease.store.event(db, sid, "job." + state, {"job": row["id"], "turn": row["turn"],
+                                                       "completed_ns": time.time_ns()})
             return
         db.execute(
             "UPDATE steps SET state=?,value=? WHERE turn=? AND key=?",
@@ -335,7 +346,7 @@ def finish_job(lease, result, error=None):
             db,
             sid,
             "job." + state,
-            {"turn": row["turn"], "job": row["id"], "key": row["key"]},
+            {"turn": row["turn"], "job": row["id"], "key": row["key"], "completed_ns": time.time_ns()},
         )
         # 工具退出后唤醒原轮次，继续按原会话和原队列顺序认领。
         lease.store.task_event(db, sid, row["turn"], "task.queued", job_id=row["id"])
@@ -345,7 +356,7 @@ def run_worker(
     store, run_turn=None, *, tools=None, lease_seconds=10, poll=0.1, once=False, queue="worker"
 ):
     """一个进程运行一个角色。普通异常会写入持久记录；崩溃由租约到期接管。"""
-    if (run_turn is None) == (tools is None) or lease_seconds <= 0 or poll <= 0 or queue not in ("worker", "router"):
+    if (run_turn is None) == (tools is None) or lease_seconds <= 0 or poll <= 0 or queue not in ("worker", "router", "dream"):
         raise ValueError("必须指定一个角色，时间参数须为正数")
     table = "turns" if tools is None else "jobs"
     while True:

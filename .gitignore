@@ -26,6 +26,8 @@ htmlcov/
 *.db
 *.db-*
 /workspaces/
+/memory/
+/eval-results/
 /demo-*/
 *.log
 *.pid

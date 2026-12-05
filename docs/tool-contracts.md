@@ -2,13 +2,13 @@
 
 本文对应 `agent_tools.py`、`coordinator.py` 和 `builtin_tools.py` 的实际实现。工具通过 OpenAI 格式 `tools[].function` 注册，参数以 JSON 传入；返回的 JSON 作为 `role=tool` 的内容进入后续模型请求。参数中未声明的字段会被拒绝。`read_image` 另附一条用户图片消息。
 
-Router 有 18 项工具：共享读取 1 项、主会话协调 10 项、基础工具 7 项。Worker 有 14 项：共享读取 1 项、Worker 协调 5 项、基础工具 7 项、`analyze_text` 1 项。工具名称参考 DSH，本项目只实现下述行为与参数。
+Router 有 19 项工具。Worker 工具包括共享读取、任务协调、七项基础工具、`analyze_text`、`compact`、`memory_stage` 和 `memory_search`。
 
 ## 初始模型输入与隔离
 
 Router 初始输入包含 `trigger_id`、输入状态 `input_state`、原始消息 `input`、已退回目标 `excluded_tickets`、当前聊天 `thread`、同聊天最近 30 项任务摘要 `related_tickets`、最近 5 条消息和 5 条主会话答复，以及适用的 `job_notification`。群消息的 `input.group_history` 是接收时固化的最近 10 条同群消息。
 
-Worker 初始输入包含 `ticket_id`、`trigger_id`、所属聊天 `thread`、首轮请求 `original_request`、当前 `message`、首轮群聊背景 `group_history`、本任务最近 5 轮完成记录 `task_history`、`segments`、任务备注 `notes` 及适用的 `job_notification`。订阅工具使用此处的 `thread`。退回的轮次不进入任务历史。后续输入和执行中插话在进入业务模型前，另做一次“是否属于原任务”的结构化模型判断。
+Worker 初始输入包含 `ticket_id`、`trigger_id`、所属聊天 `thread`、首轮请求 `original_request`、当前 `message`、首轮群聊背景 `group_history`、`segments`、任务备注 `notes` 及适用的 `job_notification`。跨轮模型轨迹由 Pi 保存到 `agent_contexts`。订阅工具使用此处的 `thread`。退回的轮次不进入任务历史。后续输入和执行中插话在进入业务模型前，另做一次“是否属于原任务”的结构化模型判断。
 
 消息投影包含 `message_id`、`sender_id`、`text`、`source`、UTC 时间 `at` 和 `meta`。`meta.parentId` 指直接回复的消息，`rootId` 指话题根消息，`threadId` 为原生线程 ID。Router 的 `input.replies_to` 和 Worker 的 `replies_to` 带直接引用 ID、有界原文摘要及全文读取资源。只有本聊天、同来源中已收录的原文会进入摘要。
 
@@ -19,7 +19,7 @@ Worker 初始输入包含 `ticket_id`、`trigger_id`、所属聊天 `thread`、�
 | 工具 | 传入参数 | 返回给模型的内容 |
 | --- | --- | --- |
 | `skill` | `name: string`，当前可用 `workspace` | `name`、技能文件全文 `text`。未知名称返回 `error`。技能说明加载进上下文后，模型按说明继续工作。 |
-| `read` | `file_path: string`；`offset: int=1`；`limit: int=2000`，1–2000 行 | `file_path`、带行号的 `text`、`total_lines`、`next_offset`。UTF-8 文本，上限 2 MiB，一次文本最多 64,000 字符。 |
+| `read` | `file_path`，首行 `offset=1`，首行字符位置 `column=0`，行数 `limit=2000`（1–2000） | 返回带行号的 `text`、`file_path` 和 `total_lines`。续读时同时传回 `next_offset` 和 `next_column`，两个游标为 null 表示读完。UTF-8 文件上限 2 MiB，每页含行号最多 64,000 字符。 |
 | `read_image` | `file_path: string` | 工具文字消息带路径和原图 `width`、`height`；单独的用户消息包含 `image_url` 图片块。文件上限 16 MiB，转换成最长边 1568 像素的 JPEG，供支持图片的模型读取。 |
 | `bash` | 必填 `description: string`、`command: string`；`timeoutMs: int=300000`，1–300000；`workdir: string=null`；`run_in_background: bool=false` | `job_id`、`type`、`state`；完成后带 `result`，其中含 `stdout`、`stderr`、`exit_code`、`timed_out`；宿主运行失败时带 `error`。后台模式立即返回；前台最多等待 5 秒，未结束则返回 Job ID，之后单独通知。命令最长 16,384 字符。 |
 | `job_list` | `{}` | `items`：当前 Session 的作业 ID、类型、状态，以及已有的结果、错误、进度。 |
@@ -29,6 +29,10 @@ Worker 初始输入包含 `ticket_id`、`trigger_id`、所属聊天 `thread`、�
 工作区是数据库旁的 `workspaces/<session_id>`，模型使用相对路径或 `/workspace/...`。`bash` 可创建和修改工作区文件。容器内有 Python、Bash 和镜像自带命令；禁网，无法访问宿主项目、凭证或其他任务工作区。资源限制固定为 0.5 CPU、128 MiB 内存、32 个进程。Shell 标准输出和错误各保留最后 64,000 字符。
 
 Shell 的恢复策略为 `never`：工具进程在运行中失联、实际执行结果未知时，Job 进入 `review`。模型收到核对要求，不能自动另起相同命令重试。后台通知本身持久化为原 Session 的新轮次；已经在前一轮读取并汇报过的结果会过滤重复通知。
+
+## 主动整理上下文
+
+`compact({})` 对两个角色都开放，返回 `{"requested":true}`。这一结果先保存为工具检查点，本批其他工具全部完成后归档对话并调用模型生成事实摘要。大工具结果与完整历史的读取路径位于各 Session 工作区。压缩后的当前请求独立于历史摘要，已经接受的用户插话一并保留。参数中额外字段会被拒绝。
 
 ## 共享协调读取
 

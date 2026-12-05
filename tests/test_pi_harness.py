@@ -6,6 +6,7 @@
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import BaseModel
@@ -13,6 +14,7 @@ from pi_ai.types import AssistantMessage, UserMessage
 
 from superagent_runtime import Store, llm, run_worker
 from superagent_runtime import pi_harness as harness
+from superagent_runtime.agent_tools import Toolbox
 from superagent_runtime.runtime import Lease, Turn
 from superagent_runtime.store import LostLease, pack
 
@@ -43,6 +45,8 @@ class Box:
         self.waiting = waiting
         self.lose_lease = lose_lease
         self.handed_back = False
+        self.compact_requested = False
+        self.builtins = SimpleNamespace(directory=Path(ctx.store.path).parent / "workspaces" / ctx.session_id)
         self.registry = {"work": (Arguments, "执行测试工作")}
 
     def schemas(self):
@@ -82,7 +86,7 @@ def test_pi_loop_replays_after_commit_before_turn_finishes(tmp_path, monkeypatch
         return {"role": "assistant", "content": "已完成"} if messages[-1]["role"] == "tool" else tool()
 
     def agent(ctx):
-        return harness.run_loop(ctx, "执行工作", ctx.prompt, Box(ctx))
+        return harness.run_loop(ctx, "执行工作", ctx.prompt, Box(ctx), active_request=pack(ctx.prompt))
 
     monkeypatch.setattr(llm, "request", model)
     # 模拟已经提交 Pi 上下文、尚未提交 turn.done 就退出进程，随后由另一个 Worker 重领。
@@ -112,7 +116,7 @@ def test_pi_tool_suspend_resumes_without_repeating_model_or_job(tmp_path, monkey
         return tool()
 
     def agent(ctx):
-        return harness.run_loop(ctx, "执行工作", ctx.prompt, Box(ctx, waiting=True))
+        return harness.run_loop(ctx, "执行工作", ctx.prompt, Box(ctx, waiting=True), active_request=pack(ctx.prompt))
 
     def work(job, args):
         jobs.append(job.id)
@@ -139,7 +143,7 @@ def test_pi_memory_survives_new_driver_and_is_isolated_by_session(tmp_path, monk
         return {"role": "assistant", "content": "已记住"}
 
     def agent(ctx):
-        return harness.run_loop(ctx, "保持各自任务记忆", ctx.prompt, Box(ctx))
+        return harness.run_loop(ctx, "保持各自任务记忆", ctx.prompt, Box(ctx), active_request=pack(ctx.prompt))
 
     monkeypatch.setattr(llm, "request", model)
     store.submit(first, {"private": "会话一的代号"})
@@ -164,7 +168,7 @@ def test_pi_does_not_swallow_runtime_lease_errors(tmp_path, monkeypatch):
     ctx = Turn(Lease(store, "turns", row, 30))
     # Pi 会将普通 Exception 转成工具错误；租约故障必须穿透该处理，立即终止旧驱动。
     with pytest.raises(LostLease, match="丢失租约"):
-        harness.run_loop(ctx, "工作", {}, Box(ctx, lose_lease=True))
+        harness.run_loop(ctx, "工作", {}, Box(ctx, lose_lease=True), active_request=pack(ctx.prompt))
     assert not contexts(store, sid)
 
 
@@ -184,7 +188,7 @@ def test_pi_final_reply_leaves_late_steer_behind_already_queued_turn(tmp_path, m
         return {"role": "assistant", "content": "完成"}
 
     def agent(ctx):
-        return harness.run_loop(ctx, "执行工作", ctx.prompt, Box(ctx))
+        return harness.run_loop(ctx, "执行工作", ctx.prompt, Box(ctx), active_request=pack(ctx.prompt))
 
     monkeypatch.setattr(llm, "request", model)
     for _ in range(3):
@@ -208,10 +212,7 @@ def test_pi_compaction_is_persisted_and_failure_keeps_previous_memory(tmp_path, 
                                              api=harness.MODEL.api, provider="deepseek", model="deepseek-flash", timestamp=0)])
         db.execute("INSERT INTO agent_contexts VALUES(?,?,?)", (sid, prior_turn, pack(harness._dump(history))))
     original = contexts(store, sid)
-    monkeypatch.setattr(harness, "MODEL", harness.MODEL.model_copy(update={"context_window": 3000}))
-    monkeypatch.setattr(harness, "DEFAULT_COMPACTION_SETTINGS", {
-        "enabled": True, "reserve_tokens": 600, "keep_recent_tokens": 400,
-    })
+    monkeypatch.setattr(harness.ContextCompactor, "CONTEXT_CHAR_LIMIT", 3000)
     summaries = []
 
     def model(messages, **options):
@@ -225,7 +226,7 @@ def test_pi_compaction_is_persisted_and_failure_keeps_previous_memory(tmp_path, 
         return {"role": "assistant", "content": "继续执行成功"}
 
     def agent(ctx):
-        return harness.run_loop(ctx, "工作", ctx.prompt, Box(ctx))
+        return harness.run_loop(ctx, "工作", ctx.prompt, Box(ctx), active_request=pack(ctx.prompt))
 
     monkeypatch.setattr(llm, "request", model)
     current = store.submit(sid, {"message": "当前请求"})
@@ -238,14 +239,132 @@ def test_pi_compaction_is_persisted_and_failure_keeps_previous_memory(tmp_path, 
             assert contexts(store, sid) == original
         else:
             assert row["state"] == "done", row["error"]
-            assert contexts(store, sid)[0]["role"] == "compactionSummary"
-            assert db.execute("SELECT count(*) FROM steps WHERE turn=? AND key LIKE 'pi.compact.%' AND state='done'",
+            assert contexts(store, sid)[0]["role"] == "user"
+            assert contexts(store, sid)[0]["content"].startswith("[Compacted]")
+            assert db.execute("SELECT count(*) FROM steps WHERE turn=? AND key LIKE 'pi.prepare.%' AND state='done'",
                               (current,)).fetchone()[0] == 1
     if not fail_summary:
         # 人为重领同一轮，核对压缩请求和最终上下文都按原检查点复用。
         snapshot = contexts(store, sid)
         count = len(summaries)
+        files = sorted((tmp_path / "workspaces" / sid / ".transcripts").glob("*.jsonl"))
         with store.transaction() as db:
             db.execute("UPDATE turns SET state='ready' WHERE id=?", (current,))
         assert run_worker(store, agent, once=True)
         assert contexts(store, sid) == snapshot and len(summaries) == count
+        assert sorted((tmp_path / "workspaces" / sid / ".transcripts").glob("*.jsonl")) == files
+
+
+@pytest.mark.parametrize("fail_retry", [False, True])
+def test_pi_reactive_compaction_retries_once_and_replays_its_decision(tmp_path, monkeypatch, fail_retry):
+    store = Store(tmp_path / "db")
+    sid = store.create_session()
+    turn = store.submit(sid, {"message": "继续分析"})
+    requests, summaries = [], []
+
+    def model(messages, **options):
+        if not options.get("tools"):
+            summaries.append(messages)
+            return {"role": "assistant", "content": "事实摘要"}
+        requests.append(messages)
+        if len(requests) == 1 or fail_retry:
+            raise llm.ContextTooLong("模拟服务端上下文长度拒绝")
+        assert "[Reactive compact]" in json.dumps(messages, ensure_ascii=False)
+        return {"role": "assistant", "content": "已恢复"}
+
+    def agent(ctx):
+        return harness.run_loop(ctx, "分析", ctx.prompt, Box(ctx), active_request="继续分析")
+
+    monkeypatch.setattr(llm, "request", model)
+    assert run_worker(store, agent, once=True)
+    assert len(requests) == 2 and len(summaries) == 1
+    with store.connection() as db:
+        row = db.execute("SELECT state,error FROM turns WHERE id=?", (turn,)).fetchone()
+    if fail_retry:
+        assert row["state"] == "failed" and "仍拒绝上下文" in row["error"]
+        assert contexts(store, sid) == []
+    else:
+        assert row["state"] == "done" and contexts(store, sid)[0]["content"].startswith("[Reactive compact]")
+        with store.transaction() as db:
+            db.execute("UPDATE turns SET state='ready' WHERE id=?", (turn,))
+        assert run_worker(store, agent, once=True)
+        assert len(requests) == 2 and len(summaries) == 1
+
+
+def test_manual_compact_waits_for_full_batch_and_keeps_steering(tmp_path, monkeypatch):
+    store = Store(tmp_path / "db")
+    sid = store.create_session()
+    turn = store.submit(sid, {"message": {"text": "读取文件后整理上下文"}})
+    workspace = tmp_path / "workspaces" / sid
+    workspace.mkdir(parents=True)
+    target = workspace / "source.txt"
+    target.write_text("文件原始内容", encoding="utf-8")
+    models, summaries = [], []
+
+    def model(messages, **options):
+        if not options.get("tools"):
+            snapshot = json.loads(messages[1]["content"])
+            # compact 在批次第一项，随后 read 的结果也必须进入归档和摘要。
+            results = [item for item in snapshot if item["role"] == "toolResult"]
+            assert [item["tool_call_id"] for item in results] == ["compact-call", "read-call"]
+            assert "文件原始内容" in json.dumps(results, ensure_ascii=False)
+            summaries.append(snapshot)
+            return {"role": "assistant", "content": "文件已读"}
+        models.append(messages)
+        if len(models) == 1:
+            store.submit(sid, {"message": {"text": "最终使用中文"}}, kind="steer")
+            return {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "compact-call", "type": "function", "function": {"name": "compact", "arguments": "{}"}},
+                {"id": "read-call", "type": "function", "function": {"name": "read", "arguments": '{"file_path":"source.txt"}'}},
+            ]}
+        text = json.dumps(messages, ensure_ascii=False)
+        assert "[Compacted]" in text and "最终使用中文" in text and "读取文件后整理上下文" in text
+        return {"role": "assistant", "content": "任务完成"}
+
+    def agent(ctx):
+        return harness.run_loop(ctx, "执行工作", ctx.prompt, Toolbox(ctx, "worker"), active_request="读取文件后整理上下文")
+
+    monkeypatch.setattr(llm, "request", model)
+    assert run_worker(store, agent, once=True)
+    assert len(models) == 2 and len(summaries) == 1
+    assert contexts(store, sid)[0]["content"].startswith("[Compacted]")
+    target.unlink()
+    with store.transaction() as db:
+        db.execute("UPDATE turns SET state='ready' WHERE id=?", (turn,))
+    assert run_worker(store, agent, once=True)
+    assert len(models) == 2 and len(summaries) == 1
+
+
+def test_manual_compact_survives_a_waiting_tool_in_the_same_batch(tmp_path, monkeypatch):
+    store = Store(tmp_path / "db")
+    sid = store.create_session()
+    turn = store.submit(sid, {"message": {"text": "统计"}, "segments": ["a"]})
+    model_calls, summary_calls = [], []
+
+    def model(messages, **options):
+        if not options.get("tools"):
+            snapshot = json.loads(messages[1]["content"])
+            assert len([m for m in snapshot if m["role"] == "toolResult"]) == 2
+            summary_calls.append(snapshot)
+            return {"role": "assistant", "content": "统计已完成"}
+        model_calls.append(messages)
+        if len(model_calls) == 1:
+            return {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "compact", "type": "function", "function": {"name": "compact", "arguments": "{}"}},
+                {"id": "analyze", "type": "function", "function": {"name": "analyze_text", "arguments": "{}"}},
+            ]}
+        return {"role": "assistant", "content": "完成"}
+
+    def agent(ctx):
+        return harness.run_loop(ctx, "统计", ctx.prompt, Toolbox(ctx, "worker"), active_request="统计")
+
+    monkeypatch.setattr(llm, "request", model)
+    assert run_worker(store, agent, once=True)
+    assert len(model_calls) == 1 and not summary_calls
+    assert not (tmp_path / "workspaces" / sid / ".transcripts").exists()
+    assert run_worker(store, tools={"analyze_text": lambda job, args: {"non_empty_lines": 1}}, once=True)
+    assert run_worker(store, agent, once=True)
+    assert len(model_calls) == 2 and len(summary_calls) == 1
+    with store.connection() as db:
+        assert db.execute("SELECT state FROM turns WHERE id=?", (turn,)).fetchone()[0] == "done"
+        assert db.execute("SELECT count(*) FROM jobs").fetchone()[0] == 1

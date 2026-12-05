@@ -73,8 +73,10 @@ class Suspend(BaseException):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, *, memory_dir=None):
         self.path = str(Path(path).resolve())
+        # 服务从项目目录启动。数据库换位置时，共享记忆目录仍由项目目录决定。
+        self.memory_dir = Path(memory_dir if memory_dir is not None else "memory").resolve()
         with self.connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
@@ -123,9 +125,26 @@ class Store:
             self.new_session(db, sid, parent)
         return sid
 
-    def new_session(self, db, sid, parent):
-        db.execute("INSERT INTO sessions(id,parent) VALUES(?,?)", (sid, parent))
+    def new_session(self, db, sid, parent, *, role="worker", title=None):
+        db.execute("INSERT INTO sessions(id,parent,role,title) VALUES(?,?,?,?)", (sid, parent, role, title))
         self.event(db, sid, "session.created", {"parent": parent})
+
+    def new_dream(self, db, *, parent=None, trigger=None, day=None):
+        """定时和手动整理共用任务轮次；定时任务没有聊天父会话。"""
+        sid = uuid.uuid4().hex
+        self.new_session(db, sid, parent, role="dream", title="整理长期记忆")
+        turn = self.new_turn(db, sid, {"trigger_id": trigger, "scheduled_day": day})
+        return sid, turn
+
+    def schedule_dream(self, day):
+        """在同一个写事务中检查和登记日期，复用轮次参数作为持久调度记录。"""
+        with self.transaction() as db:
+            if db.execute("""SELECT 1 FROM sessions s JOIN turns t ON t.sid=s.id
+                             WHERE s.role='dream' AND s.parent IS NULL
+                             AND json_extract(t.prompt,'$.scheduled_day')=?""", (day,)).fetchone():
+                return None
+            _, turn = self.new_dream(db, day=day)
+            return turn
 
     def submit(self, sid, body, kind="prompt", request_id=None):
         with self.transaction() as db:
@@ -135,7 +154,7 @@ class Store:
     def queue_head(db, sid):
         """返回同一 Session 的队首。调用方可以在同一写事务内验证并投递插话。"""
         return db.execute(
-            "SELECT id,state,epoch FROM turns WHERE sid=? AND state NOT IN ('done','failed') ORDER BY id LIMIT 1",
+            "SELECT id,state,epoch,wait_sid FROM turns WHERE sid=? AND state NOT IN ('done','failed') ORDER BY id LIMIT 1",
             (sid,),
         ).fetchone()
 
@@ -183,6 +202,65 @@ class Store:
                 for r in rows
             ]
 
+    def task_snapshot(self, chat_sid, task_id):
+        """读取一个聊天任务的当前展示状态及同一读事务内的聊天事件游标。"""
+        with self.connection() as db:
+            # WAL 中的延迟读事务固定第一次读取时的版本，允许 Worker 并发提交。
+            # 任一后续提交的事件都在返回的游标之后，不会被客户端跳过。
+            db.execute("BEGIN")
+            task = db.execute("SELECT title,state FROM sessions WHERE id=? AND parent=? AND role IN ('worker','dream')",
+                              (task_id, chat_sid)).fetchone()
+            if task is None:
+                return None
+            head = self.queue_head(db, task_id)
+            queued = db.execute(
+                "SELECT count(*) FROM turns WHERE sid=? AND id>? AND state='ready'",
+                (task_id, head["id"]),
+            ).fetchone()[0] if head else 0
+            # 已结束轮次仍可能有后台作业，按任务归属查询，避免丢失这类正在进行或待核对的工作。
+            jobs = [
+                dict(row) | {"background": bool(row["background"]), "progress": json.loads(row["progress"] or "null")}
+                for row in db.execute(
+                    """SELECT j.id AS job_id,j.turn AS turn_id,j.name AS tool,j.state,j.background,j.progress
+                       FROM jobs j JOIN turns t ON t.id=j.turn
+                       WHERE t.sid=? AND j.state IN ('ready','running','review') ORDER BY j.rowid""", (task_id,),
+                )
+            ]
+            # 静默通知和已退回的轮次不会覆盖用户可见的上一条结果。
+            result = db.execute(
+                """SELECT id AS turn_id,state,json_extract(output,'$.reply') AS reply,error FROM turns
+                   WHERE sid=? AND (state='failed' OR (state='done'
+                         AND coalesce(json_extract(output,'$.silent'),0)=0
+                         AND coalesce(json_extract(output,'$.handed_back'),0)=0))
+                   ORDER BY id DESC LIMIT 1""", (task_id,),
+            ).fetchone()
+            cursor = db.execute("SELECT coalesce(max(id),0) FROM events WHERE sid=?", (chat_sid,)).fetchone()[0]
+
+        # 以队首和作业的持久状态说明阻塞。队列为空时展示最近一次可见的轮次结算。
+        current = None
+        if head:
+            state = head["state"]
+            blocked_on = None
+            if state in ("waiting", "review"):
+                blocking_job = next((job for job in jobs if job["turn_id"] == head["id"] and not job["background"]), None)
+                if state == "review":
+                    blocked_on = {"kind": "review", "job_id": blocking_job["job_id"] if blocking_job else None}
+                elif head["wait_sid"]:
+                    blocked_on = {"kind": "session", "session_id": head["wait_sid"]}
+                elif blocking_job:
+                    blocked_on = {"kind": "job", "job_id": blocking_job["job_id"]}
+            current = {"turn_id": head["id"], "state": state, "blocked_on": blocked_on}
+        else:
+            state = result["state"] if result else "idle"
+        return {
+            "task_id": task_id, "title": task["title"],
+            "state": "stopped" if task["state"] == "stopped" else state,
+            "current_turn": current, "queued_turns": queued, "jobs": jobs,
+            "last_result": dict(result) if result else None,
+            # 使用 SSE 的十进制字符串表示，避免浏览器解析大整数后丢失游标精度。
+            "event_cursor": str(cursor),
+        }
+
     def notify_job(self, db, job_id):
         """已经完成且需要通知的后台作业只登记一次后续轮次。"""
         job = db.execute("""SELECT j.turn,j.state,t.sid FROM jobs j JOIN turns t ON t.id=j.turn
@@ -199,15 +277,16 @@ class Store:
         with self.transaction() as db:
             now = time.time()
             if table == "turns":
-                # Router 主会话与执行任务的队列各自领取，模型路由不会占用两个 Worker 槽位。
-                role = "=" if queue == "router" else "!="
+                # 三种轮次分开认领。Dream 即使有多个认领者，也只能领取全局队首；
+                # 前一个 Dream 提交文件后、轮次结算前，后一个不能替换它的发布标记。
                 row = db.execute(
-                    f"""SELECT * FROM turns t WHERE
-                    (state='ready' OR (state='running' AND until<=?))
-                    AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=t.sid AND s.role {role} 'router')
-                    AND NOT EXISTS(SELECT 1 FROM turns p WHERE p.sid=t.sid AND p.id<t.id
-                                   AND p.state NOT IN ('done','failed')) ORDER BY id LIMIT 1""",
-                    (now,),
+                    """SELECT t.* FROM turns t JOIN sessions s ON s.id=t.sid
+                    WHERE (t.state='ready' OR (t.state='running' AND t.until<=?)) AND s.role=?
+                    AND NOT EXISTS(SELECT 1 FROM turns p JOIN sessions ps ON ps.id=p.sid
+                                   WHERE p.id<t.id AND p.state NOT IN ('done','failed')
+                                   AND (p.sid=t.sid OR (s.role='dream' AND ps.role='dream')))
+                    ORDER BY t.id LIMIT 1""",
+                    (now, queue),
                 ).fetchone()
             elif table == "jobs" and names:
                 placeholders = ",".join("?" for _ in names)

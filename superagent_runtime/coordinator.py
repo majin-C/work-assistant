@@ -98,7 +98,8 @@ class Coordinator:
             ).fetchone()[0]
 
     def task(self, db, sid):
-        row = db.execute("SELECT id,parent FROM sessions WHERE id=? AND parent=?", (sid, self.chat_sid)).fetchone()
+        row = db.execute("SELECT id,parent FROM sessions WHERE id=? AND parent=? AND role='worker'",
+                         (sid, self.chat_sid)).fetchone()
         if row is None or (self.role == "worker" and sid != self.ctx.session_id):
             raise ValueError("当前角色不能访问该任务")
         return row
@@ -112,7 +113,7 @@ class Coordinator:
 
     def tickets(self, db):
         """主会话仅看到同一聊天的任务摘要，Worker 的上下文访问限于自己的任务。"""
-        rows = db.execute("SELECT id,title,scope,state FROM sessions WHERE parent=? ORDER BY rowid DESC LIMIT 30",
+        rows = db.execute("SELECT id,title,scope,state FROM sessions WHERE parent=? AND role='worker' ORDER BY rowid DESC LIMIT 30",
                           (self.chat_sid,)).fetchall()
         result = []
         for row in rows:

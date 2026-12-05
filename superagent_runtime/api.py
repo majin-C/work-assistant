@@ -4,7 +4,7 @@ import asyncio
 import json
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from .messages import ChatType, Message
@@ -24,6 +24,15 @@ def create_app(store: Store):
             raise HTTPException(404, "当前聊天中没有该任务") from None
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/conversations/{chat_type}/{chat_id:path}/tasks/{task_id}/snapshot")
+    def task_snapshot(chat_type: ChatType, chat_id: str, task_id: str):
+        # 快照与 SSE 使用同一个聊天范围，任务 ID 属于其他聊天时同样返回 404。
+        sid = router.conversation(chat_type, chat_id)
+        snapshot = store.task_snapshot(sid, task_id) if sid else None
+        if snapshot is None:
+            raise HTTPException(404, "当前聊天中没有该任务")
+        return JSONResponse(snapshot, headers={"Cache-Control": "no-store"})
 
     @app.get("/conversations/{chat_type}/{chat_id:path}/events")
     async def events(chat_type: ChatType, chat_id: str, request: Request, after: str = "0"):

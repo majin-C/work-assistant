@@ -19,6 +19,7 @@ class Skill(Arguments):
 class Read(Arguments):
     file_path: str
     offset: int = Field(default=1, ge=1)
+    column: int = Field(default=0, ge=0, description="首行已读取的字符数，续读超长行时传入 next_column")
     limit: int = Field(default=2000, ge=1, le=2000)
 
 
@@ -139,10 +140,26 @@ class Builtins:
             if target.stat().st_size > 2 * 1024 * 1024:
                 raise ValueError("read 的文本文件上限为 2 MiB")
             lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-            stop = min(args.offset - 1 + args.limit, len(lines))
-            text = "\n".join(f"{n + 1}: {lines[n]}" for n in range(args.offset - 1, stop))
-            return {"file_path": args.file_path, "text": text[:64_000], "total_lines": len(lines),
-                    "next_offset": stop + 1 if stop < len(lines) else None}
+            index, column = args.offset - 1, args.column
+            if column and (index >= len(lines) or column > len(lines[index])):
+                raise ValueError("column 超过起始行的长度")
+            remaining, parts = 64_000, []
+            # 游标只跨过已返回的字符。即使一条 JSONL 记录超过整页，也可从同一行的列继续。
+            while index < min(len(lines), args.offset - 1 + args.limit):
+                prefix = f"{index + 1}: "
+                room = remaining - len(prefix) - bool(parts)
+                if room <= 0:
+                    break
+                fragment = lines[index][column:column + room]
+                parts.append(prefix + fragment)
+                remaining = room - len(fragment)
+                column += len(fragment)
+                if column < len(lines[index]):
+                    break
+                index, column = index + 1, 0
+            more = index < len(lines)
+            return {"file_path": args.file_path, "text": "\n".join(parts), "total_lines": len(lines),
+                    "next_offset": index + 1 if more else None, "next_column": column if more else None}
         if name == "read_image":
             target = self.path(args.file_path)
             if target.stat().st_size > 16 * 1024 * 1024:

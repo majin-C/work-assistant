@@ -15,8 +15,9 @@ flowchart LR
     M --> D[llm.request / DeepSeek HTTP]
     A --> T[Pi AgentTool]
     T --> B[Toolbox / 协调工具 / Docker Jobs]
-    A --> P[Pi compaction]
-    P --> M
+    A --> P[s08 四步上下文整理]
+    P --> F[Session 工作区原文归档]
+    P --> D
     A --> S[(SQLite steps 检查点)]
     A --> C
     W --> E[任务结果 / SSE / 飞书投递]
@@ -34,7 +35,8 @@ flowchart LR
 | 领取轮次 | `turns.state=running`、epoch、until | 监督器补进程，租约到期后重领；旧 epoch 无权提交。 |
 | `pi.context` | 本轮开始时的模型上下文基线，保存到 `steps` | 重领时使用冻结基线，防止把本轮已写入的最终上下文再次拼进去。 |
 | `pi.inbox.N` | 冻结该模型边界读取的插话，并完成任务归属判断 | 重放旧边界时复用已有输入，新插话留到下一边界或下一轮次。 |
-| `pi.compact.N`，仅超预算时 | Pi 摘要与保留消息，保存到 `steps` | 已提交摘要直接复用；请求结果未提交可重发。摘要失败不覆盖会话记忆。 |
+| `pi.prepare.N` | 四步整理后的消息视图及归档路径，手动请求也在这里处理 | 已提交裁剪和摘要直接复用，摘要失败保留此前 Session 上下文。 |
+| `pi.reactive.N`、`pi.model.N.retry`，仅 API 拒绝长度时 | 一次补救压缩及重试结果 | 首次长度拒绝也保存为模型步骤结果，恢复时直接重放补救路径。 |
 | `pi.model.N` | 系统提示、规范化模型消息、完整工具 schema，以及模型结果 | 已完成请求不重复发送；请求已发出而尚未保存时可能重发。 |
 | `pi.tool.N.M` | 原工具步骤结果，或等待型 Job 与 `waiting` 状态 | 已完成工具复用；等待型 Job 完成后重领本轮。Bash 结果未知继续遵守 `never` 策略，进入 review。 |
 | `pi.commit` | 最终模型视图与 `agent_contexts` 在同一租约事务提交 | 若这里之后、turn.done 之前退出，仍从 `pi.context` 基线重放已保存步骤，不重复追加消息。 |
@@ -44,6 +46,17 @@ Pi 的普通工具异常机制会把 Exception 转成工具错误。适配器让
 
 ## 上下文压缩与记忆范围
 
-服务采用 128000 token 的上下文预算，沿用 Pi 默认的 16384 token 余量和 20000 token 近期内容预算，同时计入系统提示和工具 schema 的开销。当前传输不记录模型的精确 usage，触发条件使用 Pi 估算。压缩使用 Pi 的切分、摘要提示和摘要合并逻辑；旧摘要可以再次合并。工具调用与结果的配对由 Pi 切分逻辑处理。
+上下文整理遵循 [learn-claude-code s08](https://github.com/shareAI-lab/learn-claude-code/tree/448c75bb596917ad196cc1fb7558f459c5c50fdd/s08_context_compact)，由 `context_compact.py` 处理 Pi 原生消息。触发单位统一为序列化消息的字符数，模型元信息中的窗口为 128000 token。
 
-压缩只改变 `agent_contexts` 的模型视图，不删除聊天记录、业务轮次和工具步骤。摘要请求失败或压缩后仍超预算会让当前轮次失败并保留原上下文；超大的单条输入需要缩小后重新提交。备注在 `sessions.notes` 中单独保存。这里实现的是会话上下文持久化与摘要，不包含向量数据库、跨任务检索或自动事实记忆系统。
+| 顺序 | 触发和处理 |
+| --- | --- |
+| `tool_result_budget` | 每次模型请求前检查最新工具批次。总结果超过 200000 字符时，从最大的结果开始，把超过 30000 字符的结果完整落盘，保留 2000 字符预览和读取路径。 |
+| `snip_compact` | 消息达到 50 条时归档全文，保留最初 3 条、归档标记及近期消息，目标为 30 条。保护 Pi 多结果批次后数量可以略高，当前请求被剪掉时补回。 |
+| `micro_compact` 与 `fit_tool_results` | 超过 50000 字符时才执行。最近三条已读结果及未读结果优先保留，较早长结果先落盘再替换为路径，目标降到 40000 字符。仍过大时将大结果替换为 1000 字符预览与完整路径。 |
+| `compact_history` | 整理后仍超过 50000 字符时，归档全文并请求事实摘要。摘要输入最多 80000 字符，输出最多 2000 token。当前请求以 `Current user request` 单独保存，摘要标注为历史参考。 |
+
+Router 与 Worker 均提供无参数的 `compact` 工具，整个工具批次的结果追加完成后再执行摘要。同批含等待型工具时，等其结果可用再压缩。当前请求由角色入口显式传入，Worker 同时保留原始任务范围，已接受的插话在各模型边界追加。
+
+模型明确返回上下文超长时，`llm.ContextTooLong` 触发一次 `reactive_compact`。归档后总结旧历史，并保留最近五条消息及其完整工具批次。同一步第二次仍超长时向运行库结算失败。HTTP 原始错误正文会被清理。
+
+归档位于数据库旁 `workspaces/<sid>/.transcripts/*.jsonl`，工具全文位于 `.task_outputs/tool-results/*.txt`，模型可以使用 `read` 按工作区相对路径读取。文件采用 UUID 名称防止覆盖，写入完成后再提交检查点。完整消息、轮次和步骤继续保存在 SQLite。摘要失败时旧 `agent_contexts` 保留，已经提交的整理与摘要在故障重放中直接复用。

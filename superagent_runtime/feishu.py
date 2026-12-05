@@ -60,10 +60,10 @@ class FeishuGateway:
             return
         with self.store.transaction() as db:
             db.execute(
-                """INSERT OR IGNORE INTO messages(id,source,chat_type,chat_id,message_id,raw)
-                   VALUES(?,'feishu',?,?,?,?)""",
+                """INSERT OR IGNORE INTO messages(id,source,chat_type,chat_id,message_id,raw,body)
+                   VALUES(?,'feishu',?,?,?,?,?)""",
                 (uuid.uuid4().hex, "direct" if message["chat_type"] == "p2p" else "group",
-                 message["chat_id"], message["message_id"], pack(event)),
+                 message["chat_id"], message["message_id"], pack(event), pack({"received_ns": time.time_ns()})),
             )
 
     def route_one(self):
@@ -74,7 +74,8 @@ class FeishuGateway:
                 SELECT *,row_number() OVER (PARTITION BY chat_type,chat_id ORDER BY seq) AS position
                 FROM messages WHERE source='feishu' AND direction='in' AND state='ready' AND raw IS NOT NULL)
                 SELECT * FROM heads h WHERE position=1 AND NOT EXISTS (
-                    SELECT 1 FROM messages p WHERE p.source=h.source AND p.chat_type=h.chat_type
+                    SELECT 1 FROM messages p JOIN turns t ON t.id=p.router_turn
+                    WHERE t.state NOT IN ('done','failed') AND p.source=h.source AND p.chat_type=h.chat_type
                     AND p.chat_id=h.chat_id AND p.message_id=json_extract(h.raw,'$.message.parent_id')
                     AND p.routing_state='pending')
                 ORDER BY seq LIMIT 1""").fetchone()
@@ -102,6 +103,12 @@ class FeishuGateway:
         command = text.lstrip()
         for key in bot_keys:
             command = command.removeprefix(key).lstrip()
+        # 仅将确实 @ 本机器人的精确 Dream 命令交给 Router；其余消息保留原先的展示格式。
+        dream_command = command.rstrip()
+        for key in bot_keys:
+            dream_command = dream_command.removesuffix(key).rstrip()
+        if dream_command == "/dream":
+            text = dream_command
         steer_now = bool(bot_keys) and command.startswith("/立即")
         if steer_now:
             text = command.removeprefix("/立即").lstrip()

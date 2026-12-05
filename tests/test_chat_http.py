@@ -4,9 +4,10 @@ import asyncio
 
 import httpx
 
-from superagent_runtime import Store
+from superagent_runtime import Store, run_worker
 from superagent_runtime.api import create_app
 from superagent_runtime.router import Router
+from superagent_runtime.runtime import Job, Lease, finish_job
 
 
 def test_concurrent_http_redelivery_is_scoped_to_one_conversation(tmp_path):
@@ -71,5 +72,59 @@ def test_http_input_limits_and_invalid_sse_cursors(tmp_path):
                 assert (await client.get(url, params={"after": cursor})).status_code == 400
                 response = await client.get(url, params={"after": 0}, headers={"Last-Event-ID": cursor})
                 assert response.status_code == 400
+
+    asyncio.run(check())
+
+
+def test_task_snapshot_shows_waiting_job_and_keeps_chat_scope(tmp_path, monkeypatch):
+    store = Store(tmp_path / "db")
+    router = Router(store)
+    message = {"message_id": "waiting", "chat_type": "direct", "chat_id": "team/one",
+               "sender_id": "u", "text": "统计样本"}
+    accepted = router.accept(message)
+    with store.transaction() as db:
+        assigned = router.assign(db, accepted["trigger_id"], title="统计样本")
+    task_id, turn_id = assigned["ticket_id"], assigned["turn_id"]
+    assert run_worker(store, lambda ctx: ctx.run_job("sample", "analyze_text", {}, replay="safe"), once=True)
+    job = Job(Lease(store, "jobs", store.claim("jobs", 60, ["analyze_text"]), 60))
+    job.checkpoint({"completed_segments": 2})
+    store.submit(task_id, {"message": "后续任务"}, kind="follow_up")
+    router.accept({**message, "chat_id": "team/two"})
+    sid = router.conversation("direct", "team/one")
+
+    async def check():
+        transport = httpx.ASGITransport(app=create_app(store))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            path = f"/conversations/direct/team/one/tasks/{task_id}/snapshot"
+            response = await client.get(path)
+            assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+            snapshot = response.json()
+            assert snapshot["task_id"] == task_id and snapshot["state"] == "waiting"
+            assert snapshot["current_turn"] == {"turn_id": turn_id, "state": "waiting",
+                                                 "blocked_on": {"kind": "job", "job_id": job.id}}
+            assert snapshot["queued_turns"] == 1 and snapshot["last_result"] is None
+            assert snapshot["jobs"] == [{"job_id": job.id, "turn_id": turn_id, "tool": "analyze_text",
+                                         "state": "running", "background": False, "progress": {"completed_segments": 2}}]
+            assert snapshot["event_cursor"] == str(store.events(sid)[-1]["id"])
+            assert (await client.get(path.replace("team/one", "team/two"))).status_code == 404
+
+            # 在快照已读队首、尚未读作业和游标时，从另一连接结算 Job。
+            # 同一个读事务应继续看到结算前的状态与游标，之后的 SSE 能补到唤醒事件。
+            queue_head = store.queue_head
+
+            def settle_after_head(db, current_task):
+                head = queue_head(db, current_task)
+                finish_job(job.lease, {"count": 7})
+                return head
+
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "queue_head", settle_after_head)
+                raced = await client.get(path)
+            assert raced.json() == snapshot
+            events = store.events(sid, int(snapshot["event_cursor"]))
+            assert [(item["kind"], item["data"]["turn_id"]) for item in events] == [("task.queued", turn_id)]
+            resumed = (await client.get(path)).json()
+            assert resumed["current_turn"] == {"turn_id": turn_id, "state": "ready", "blocked_on": None}
+            assert resumed["jobs"] == [] and resumed["event_cursor"] == str(events[-1]["id"])
 
     asyncio.run(check())

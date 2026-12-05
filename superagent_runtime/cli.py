@@ -12,7 +12,7 @@ from .store import Store
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("role", choices=("demo", "feishu", "init", "api", "router-agent", "agent", "tool"))
+    parser.add_argument("role", choices=("demo", "feishu", "init", "api", "router-agent", "agent", "tool", "dream"))
     parser.add_argument("--db", required=True)
     parser.add_argument("--app", help="导出 run_turn 和/或 TOOLS 的 Python 模块")
     parser.add_argument("--port", type=int, default=8000)
@@ -63,6 +63,10 @@ def main():
         from .router_agent import run_turn
 
         run_worker(store, run_turn, lease_seconds=args.lease, queue="router")
+    elif args.role == "dream":
+        from .dream import run_scheduler
+
+        run_scheduler(store, lease_seconds=args.lease)
     elif args.role in ("agent", "tool"):
         if not args.app:
             parser.error("worker 需要 --app 指定可导入的插件")

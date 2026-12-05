@@ -5,6 +5,8 @@ import json
 from pydantic import BaseModel
 
 from . import builtin_tools, coordinator
+from .active_memory import recall_snapshot
+from .memory import SearchMemory, StageMemory, record_query, stage_memory
 
 
 class Analyze(coordinator.Arguments):
@@ -22,11 +24,15 @@ class Toolbox:
         self.coordinator = coordinator.Coordinator(ctx, role)
         self.builtins = builtin_tools.Builtins(ctx)
         self.handed_back = False
+        self.compact_requested = False
         self.analysis = None
         self.report = None
         self.registry = {**coordinator.COMMON, **(coordinator.MAIN if role == "router" else coordinator.WORKER), **builtin_tools.TOOLS}
+        self.registry["compact"] = (coordinator.Arguments, "在本批工具全部执行并记录结果后，将对话归档并生成摘要，释放上下文空间。无参数。")
         if role == "worker":
             self.registry["analyze_text"] = (Analyze, "直接统计当前输入 segments 的非空行，无分段时统计当前消息。无须传参，原文由程序读取，在 Docker 中逐段执行。")
+            self.registry["memory_stage"] = (StageMemory, "暂存一条可共享的长期记忆候选及其真实证据，交给 Dream 复核。")
+            self.registry["memory_search"] = (SearchMemory, "用关键词、自然语言或错误特征查询已发布的共享记忆，注意核对原文适用条件。")
 
     def names(self):
         return sorted(self.registry)
@@ -74,6 +80,15 @@ class Toolbox:
             args = self.registry[name][0].model_validate_json(arguments)
         except ValueError as exc:
             return {"error": str(exc)}
+        if name == "memory_stage":
+            return stage_memory(self.ctx, key, args)
+        if name == "memory_search":
+            # 独立检查点让评分可以核对交互来源，工具返回值仍只面向正式记忆。
+            self.ctx.atomic("memory.signal." + key, None, lambda db: record_query(self.ctx, key, args.query))
+            # 搜索也在事务外完成，模型通过同一个 Markdown 引用传输读取结果。
+            # 保留原始用户指定的环境，改写后的检索词不能扩大到别的适用范围。
+            current = self.ctx.prompt["message"]["text"] if self.ctx.prompt.get("trigger_id") else None
+            return recall_snapshot(self.ctx, key, args.query, current=current, manual=True)
         if name.startswith("orchestrator_"):
             def apply(db):
                 # 一个工具调用的已知拒绝不留下半次副作用，错误文本同样保存为工具结果。
@@ -91,6 +106,10 @@ class Toolbox:
                                 and args.trigger_id == self.ctx.prompt.get("trigger_id"))
             if name == "orchestrator_report" and value.get("reported"):
                 self.report = args.model_dump()
+        elif name == "compact":
+            # 先持久化已接受的请求，Pi 会在整个工具批次闭合后统一压缩。
+            value = self.ctx.atomic(key, [name, args.model_dump()], lambda db: {"requested": True})
+            self.compact_requested = True
         elif name == "analyze_text":
             # 入库原文是工具输入的唯一来源；模型只选择调用，不能无意改写待统计文本。
             segments = self.ctx.prompt.get("segments") or [self.ctx.prompt["message"]["text"]]

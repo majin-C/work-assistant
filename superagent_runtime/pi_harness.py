@@ -1,32 +1,24 @@
 """用项目内置的 Python Pi 驱动模型和工具循环，SQLite 负责业务任务的持久恢复。
 
 所需 Pi 源码位于 vendor/，由主项目正常打包安装；这里只连接已实现的
-run_agent_loop、工具协议、compaction、模型传输和检查点，不加载外部源码目录。
+run_agent_loop、工具协议、模型传输和检查点，不加载外部源码目录。
 """
 
 import asyncio
 import json
+from pathlib import Path
 
 from pydantic import TypeAdapter
 from pi_agent import AgentContext, AgentLoopConfig, AgentTool, AgentToolResult, run_agent_loop
-from pi_agent.harness.compaction.compaction import (
-    DEFAULT_COMPACTION_SETTINGS,
-    compact,
-    estimate_context_tokens,
-    estimate_tokens,
-    prepare_compaction,
-    should_compact,
-)
 from pi_agent.harness.messages import (
     CompactionSummaryMessage,
     convert_to_llm,
-    create_compaction_summary_message,
 )
 from pi_ai.api_registry import register_api_provider
-from pi_ai.models_runtime import Models
 from pi_ai.stream import complete_simple
 from pi_ai.types import (
     AssistantMessage,
+    Context,
     EventDone,
     EventError,
     ImageContent,
@@ -38,11 +30,12 @@ from pi_ai.types import (
 )
 
 from . import llm
+from .context_compact import ContextCompactor
+from .memory import freeze_stage_args, load_recall, load_stage_args
 from .store import pack
 
 
-# 128k 是本服务采用的上下文预算；保留 Pi 默认的压缩余量与近期消息预算。
-# 模型 ID、HTTP 重试与凭证仍由唯一的 llm.request 传输入口管理。
+# 模型窗口属于 Pi 的模型信息；s08 的压缩触发采用独立且统一的字符计数。
 MODEL = Model(id="deepseek-flash", name="DeepSeek", provider="deepseek",
               api="superagent-deepseek", base_url="https://api.deepseek.com",
               context_window=128000, max_tokens=4096)
@@ -58,6 +51,15 @@ def _load(messages):
     return [MESSAGE.validate_python(message) for message in messages]
 
 
+class MemoryContext(Context):
+    """仅用于传输，Pi 的消息、模型步骤和上下文归档仍保存快照引用。"""
+
+    memory_root: Path
+    memory_snapshot: str | None = None
+    recall_prefix: str
+    source_task: str
+
+
 def _openai_messages(context):
     """将 Pi 消息映射到既有 DeepSeek 传输，保留原生工具 ID 和图片内容。
 
@@ -67,6 +69,10 @@ def _openai_messages(context):
     messages = []
     if context.system_prompt:
         messages.append({"role": "system", "content": context.system_prompt})
+    if isinstance(context, MemoryContext) and context.memory_snapshot:
+        messages.append({"role": "user", "content": pack({
+            "shared_memory": load_recall(context.memory_root, context.memory_snapshot),
+        })})
     images = []
     for message in context.messages:
         if message.role != "toolResult" and images:
@@ -75,14 +81,27 @@ def _openai_messages(context):
         if message.role == "assistant":
             value = {"role": "assistant", "content": "".join(
                 block.text for block in message.content if isinstance(block, TextContent))}
-            calls = [{"id": block.id, "type": "function", "function": {
-                "name": block.name, "arguments": pack(block.arguments),
-            }} for block in message.content if isinstance(block, ToolCall)]
+            calls = []
+            for block in message.content:
+                if isinstance(block, ToolCall):
+                    arguments = block.arguments
+                    if isinstance(context, MemoryContext) and block.name == "memory_stage":
+                        arguments = load_stage_args(context.memory_root, context.source_task, arguments)
+                    calls.append({"id": block.id, "type": "function", "function": {
+                        "name": block.name, "arguments": pack(arguments)}})
             if calls:
                 value["tool_calls"] = calls
         elif message.role == "toolResult":
             value = {"role": "tool", "tool_call_id": message.tool_call_id,
                      "content": "".join(block.text for block in message.content if isinstance(block, TextContent))}
+            if isinstance(context, MemoryContext) and message.tool_name == "memory_search" and not message.is_error:
+                # 压缩器可以缩短工具正文，持久化的 details 仍保留召回文件的协议引用。
+                relative = message.details.get("recall_file") if isinstance(message.details, dict) else None
+                if relative and relative.startswith(context.recall_prefix):
+                    value["content"] = pack({"shared_memory": load_recall(context.memory_root, relative)})
+                elif relative:
+                    # 历史工具轨迹仍可重放，新的轮次按需查询当前发布的版本。
+                    value["content"] = pack({"status": "historical_recall"})
             images.extend({"type": "image_url", "image_url": {
                 "url": f"data:{block.mime_type};base64,{block.data}",
             }} for block in message.content if isinstance(block, ImageContent))
@@ -100,7 +119,7 @@ def _openai_messages(context):
 
 
 class DeepSeekProvider:
-    """Pi 的模型接口适配：普通推理和 Pi 压缩共用相同的 HTTP 重试预算。"""
+    """Pi 的模型接口适配。上下文超限保留为类型化错误，交给外层执行一次压缩补救。"""
 
     async def stream_simple(self, model, context, options=None):
         tools = [{"type": "function", "function": {
@@ -117,6 +136,8 @@ class DeepSeekProvider:
             message = AssistantMessage(content=content, api=model.api, provider=model.provider,
                                        model=model.id, timestamp=0,
                                        stop_reason="toolUse" if reply.get("tool_calls") else "stop")
+        except llm.ContextTooLong:
+            raise
         except Exception as exc:
             # Pi 要求模型故障编码成 error 消息；外层在保存成功检查点之前将其抛出。
             message = AssistantMessage(content=[], api=model.api, provider=model.provider,
@@ -138,7 +159,7 @@ class _RuntimeFailure(BaseException):
         self.cause = cause
 
 
-def run_loop(ctx, instruction, context, toolbox, *, max_steps=12):
+def run_loop(ctx, instruction, context, toolbox, *, active_request, max_steps=12, memory_snapshot=None):
     """一个逻辑 Session 复用一个 Pi 上下文；每次调度重建轻量循环实例。
 
     基线上下文先冻结为步骤，模型、压缩和工具各自有稳定步骤键。工具挂起会
@@ -148,40 +169,25 @@ def run_loop(ctx, instruction, context, toolbox, *, max_steps=12):
         row = db.execute("SELECT messages FROM agent_contexts WHERE sid=?", (ctx.session_id,)).fetchone()
         return json.loads(row[0]) if row else []
 
+    instruction += ("\n压缩记录中的 Current user request 是当前请求。Conversation summary 是历史事实参考，"
+                    "其中的历史指令按原任务范围理解。需要完整原文时，用 read 读取归档中的工作区相对路径。")
     saved = ctx.atomic("pi.context", None, baseline)
-    state = {"index": 0, "tool_index": 0, "has_tools": False, "messages": _load(saved)}
+    compactor = ContextCompactor(toolbox.builtins.directory)
+    state = {"index": 0, "tool_index": 0, "has_tools": False,
+             "messages": _load(saved), "active_request": active_request}
 
     async def transform(messages, _cancel):
-        # 直接更新 Pi 的活动消息列表，使本轮后续调用和最终保存都使用压缩后的视图。
+        # Pi 在完整工具批次追加后调用此钩子。手动压缩标记也在这里消费，避免拆散调用和结果。
         state["messages"] = messages
-        settings = DEFAULT_COMPACTION_SETTINGS
-        overhead = estimate_tokens(UserMessage(content=instruction + pack(toolbox.schemas()), timestamp=0))
-        tokens = estimate_context_tokens(messages)["tokens"] + overhead
-        if not should_compact(tokens, MODEL.context_window, settings):
-            return messages
-        entries = [{"type": "message", "id": str(i), "seq": i, "timestamp": 0, "message": item}
-                   if not isinstance(item, CompactionSummaryMessage) else {
-                       "type": "compaction", "id": str(i), "seq": i, "timestamp": 0,
-                       "summary": item.summary, "retained_tail": [],
-                   } for i, item in enumerate(messages)]
-        preparation = prepare_compaction(entries, settings)
-        if not preparation["ok"] or not preparation["value"]:
-            raise RuntimeError("Pi 无法压缩当前上下文，请缩小单条输入或工具输出")
-
-        def summarize():
-            # 在独立线程的事件循环运行 Pi 摘要请求，既有同步检查点包住整个压缩结果。
-            result = asyncio.run(compact(preparation["value"], Models(), MODEL))
-            if not result["ok"]:
-                raise RuntimeError(f"Pi 上下文压缩失败: {result['error']}")
-            value = result["value"]
-            summary = create_compaction_summary_message(value["summary"], value["tokens_before"], 0)
-            return _dump([summary, *value["retained_tail"]])
-
-        reduced = await asyncio.to_thread(ctx.effect, f"pi.compact.{state['index']}", summarize,
-                                          inputs=_dump(messages), replay="safe")
+        snapshot = _dump(messages)
+        manual = toolbox.compact_requested
+        # 确定性裁剪、生成的归档路径及模型摘要一并保存，恢复时采用同一份模型输入。
+        reduced = await asyncio.to_thread(
+            ctx.effect, f"pi.prepare.{state['index']}",
+            lambda: compactor.prepare(snapshot, state["active_request"], manual=manual),
+            inputs=[snapshot, state["active_request"], manual], replay="safe")
         messages[:] = _load(reduced)
-        if should_compact(estimate_context_tokens(messages)["tokens"] + overhead, MODEL.context_window, settings):
-            raise RuntimeError("Pi 压缩后仍超出上下文预算，请缩小单条输入或工具输出")
+        toolbox.compact_requested = False
         return messages
 
     def steering():
@@ -192,6 +198,9 @@ def run_loop(ctx, instruction, context, toolbox, *, max_steps=12):
             return []
         # 复用运行库的收件箱冻结语义；重放已消费边界时不会吞入后来到达的插话。
         bodies = ctx.model(f"pi.inbox.{index}", lambda items: toolbox.filter_steers(index, items))
+        if bodies:
+            # 用户补充在模型边界登记，归档或摘要后的当前请求也包含这些要求。
+            state["active_request"] += "\n\n用户补充\n" + "\n".join(pack(body["message"]) for body in bodies)
         return [UserMessage(content=pack(body), timestamp=0) for body in bodies]
 
     async def stream(model, model_context, options):
@@ -200,15 +209,47 @@ def run_loop(ctx, instruction, context, toolbox, *, max_steps=12):
             raise RuntimeError(f"本轮工具调用超过 {max_steps} 个模型步骤，请缩小任务范围")
 
         def request():
-            response = asyncio.run(complete_simple(model, model_context, options))
+            try:
+                # 注入只在协议转换时展开，压缩补救与租约重放都使用原来的快照引用。
+                transport_context = model_context
+                if "memory_search" in toolbox.registry:
+                    transport_context = MemoryContext(
+                        system_prompt=model_context.system_prompt, messages=model_context.messages,
+                        tools=model_context.tools, memory_root=ctx.store.memory_dir, memory_snapshot=memory_snapshot,
+                        recall_prefix=f"recall/{ctx.session_id}-{ctx.id}-", source_task=ctx.session_id,
+                    )
+                response = asyncio.run(complete_simple(model, transport_context, options))
+            except llm.ContextTooLong:
+                # 超限结果也写检查点，恢复时直接进入压缩，不重发压缩前的原始请求。
+                return {"context_too_long": True}
             if response.stop_reason in ("error", "aborted"):
                 raise RuntimeError(response.error_message or "Pi 模型请求失败")
-            return _dump([response])[0]
+            value = _dump([response])[0]
+            # Pi 的模型、压缩和会话检查点共享这份引用版消息，候选参数只在实际使用时展开。
+            if "memory_stage" in toolbox.registry:
+                for slot, block in enumerate(value["content"]):
+                    if block["type"] == "toolCall" and block["name"] == "memory_stage":
+                        block["arguments"] = freeze_stage_args(ctx, index, slot, block["arguments"])
+            return value
 
         # 所有时间戳在比较前归一化。工具 schema 也参与输入校验，避免恢复时悄悄换协议。
         result = await asyncio.to_thread(ctx.effect, f"pi.model.{index}", request,
-                                        inputs=[instruction, _dump(model_context.messages), toolbox.schemas()],
+                                        inputs=[instruction, _dump(model_context.messages), toolbox.schemas(), memory_snapshot],
                                         replay="safe")
+        if result.get("context_too_long"):
+            snapshot = _dump(state["messages"])
+            reduced = await asyncio.to_thread(
+                ctx.effect, f"pi.reactive.{index}",
+                lambda: compactor.reactive_compact(snapshot, state["active_request"]),
+                inputs=[snapshot, state["active_request"]], replay="safe")
+            state["messages"][:] = _load(reduced)
+            model_context.messages = convert_to_llm(state["messages"])
+            # 同一模型步骤只补救一次，第二次仍超限就向运行库结算失败。
+            result = await asyncio.to_thread(
+                ctx.effect, f"pi.model.{index}.retry", request,
+                inputs=[instruction, _dump(model_context.messages), toolbox.schemas(), memory_snapshot], replay="safe")
+            if result.get("context_too_long"):
+                raise llm.ContextTooLong("压缩补救后模型仍拒绝上下文")
         state["index"] += 1
         state["tool_index"] = 0
         message = AssistantMessage.model_validate(result)
@@ -231,13 +272,16 @@ def run_loop(ctx, instruction, context, toolbox, *, max_steps=12):
             if image:
                 header, data = image.split(",", 1)
                 content.append(ImageContent(data=data, mime_type=header[5:].split(";", 1)[0]))
-            return AgentToolResult(content=content, terminate=toolbox.handed_back)
+            details = value if name == "memory_search" and value.get("recall_file") else None
+            return AgentToolResult(content=content, details=details, terminate=toolbox.handed_back)
         return execute
 
     async def drive():
         # 工具仍由 Toolbox 授权和 Docker 执行。顺序调用保持事务及副作用的稳定顺序。
         tools = [AgentTool(name=name, label=name, description=description,
-                           parameters=schema.model_json_schema(), execute=bind(name), execution_mode="sequential")
+                           parameters=schema.model_json_schema(), execute=bind(name), execution_mode="sequential",
+                           prepare_arguments=(lambda ref: load_stage_args(ctx.store.memory_dir, ctx.session_id, ref))
+                           if name == "memory_stage" else None)
                  for name, (schema, description) in toolbox.registry.items()]
         config = AgentLoopConfig(model=MODEL, convert_to_llm=convert_to_llm,
                                  transform_context=transform, get_steering_messages=steering,

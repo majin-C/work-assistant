@@ -332,6 +332,29 @@ def test_quote_waits_for_its_parent_without_blocking_other_chats(tmp_path):
         assert links["quote"] == links["pending"] != links["unrelated"]
 
 
+def test_router_failure_releases_quoted_and_independent_messages(tmp_path):
+    store = Store(tmp_path / "db")
+    api = API()
+    gateway = FeishuGateway(store, api)
+    gateway.receive(event("parent", kind="p2p"))
+    assert gateway.route_one()
+    gateway.receive(event("reply", kind="p2p", parent="parent"))
+    gateway.receive(event("separate", kind="p2p"))
+    assert not gateway.route_one()
+
+    def fail(ctx):
+        raise RuntimeError("模拟路由模型不可用")
+
+    # 使用真实失败结算事务验证队首放行和持久化回执。
+    assert run_worker(store, fail, queue="router", once=True)
+    assert gateway.route_one() and gateway.route_one()
+    with store.connection() as db:
+        assert dict(db.execute("SELECT message_id,routing_state FROM messages")) == {
+            "parent": "review", "reply": "pending", "separate": "pending"}
+    assert gateway.deliver_one() and not gateway.deliver_one()
+    assert api.calls[0][0] == "parent" and "路由失败" in api.calls[0][1]
+
+
 @pytest.mark.parametrize("kind", ["worker-result", "router-reply"])
 def test_same_message_id_in_other_http_chat_never_delivered_to_feishu(tmp_path, kind):
     store = Store(tmp_path / "db")

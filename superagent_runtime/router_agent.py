@@ -5,6 +5,7 @@ import json
 from .agent_tools import Toolbox
 from .pi_harness import run_loop
 from .messages import message_view
+from .store import pack
 
 
 INSTRUCTION = """你是 Router 主会话，负责当前聊天的消息研判、任务分配、协调和回复。
@@ -56,7 +57,7 @@ def run_turn(ctx):
                 "job_notification": ctx.prompt.get("job_notification")}
 
     frozen = ctx.atomic("router.context", ctx.prompt, context)
-    result = run_loop(ctx, INSTRUCTION, frozen, toolbox)
+    result = run_loop(ctx, INSTRUCTION, frozen, toolbox, active_request=pack(frozen["input"]["message"]))
     with ctx.lease.write() as db:
         row = db.execute("SELECT routing_state,source,raw FROM messages WHERE id=?", (trigger,)).fetchone()
         if row["routing_state"] == "pending":

@@ -37,6 +37,7 @@ def demo_slots(db, port, lease, *, feishu=False):
         ("agent-2", "agent", ["--app", "superagent_runtime.chat_agent"]),
         ("tool-1", "tool", ["--app", "superagent_runtime.docker_tool"]),
         ("tool-2", "tool", ["--app", "superagent_runtime.docker_tool"]),
+        ("dream", "dream", []),
     )
     if feishu:
         roles += (("feishu", "feishu", []),)
@@ -76,7 +77,7 @@ def supervise(slots):
                     slot.delay = min(slot.delay * 2, 5)
                 if now >= slot.start_after:
                     environment = os.environ.copy()
-                    if not slot.name.startswith("agent-") and slot.name != "router-agent":
+                    if not slot.name.startswith("agent-") and slot.name not in ("router-agent", "dream"):
                         environment.pop("DEEPSEEK_API_KEY", None)
                     if slot.name != "feishu":
                         environment.pop("FEISHU_APP_ID", None)

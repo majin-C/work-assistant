@@ -9,17 +9,19 @@ description = "SQLite-backed durable agent sessions and local worker processes"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115,<1",
+    "filelock>=3.16,<4",
     "jsonschema>=4,<5",
     "lark-oapi>=1.6,<2",
     "openai>=1.109,<3",
     "pillow>=11,<13",
     "pydantic>=2,<3",
     "python-dotenv>=1,<2",
+    "regex>=2024.11.6,<2027",
     "uvicorn>=0.29,<1",
 ]
-# 自有代码采用 Apache-2.0；随发行包收录的 Pi 源码保留 MIT 许可和来源说明。
+# 自有代码采用 Apache-2.0；Pi 源码和 s08 压缩规则的改编保留各自 MIT 许可及来源说明。
 license = "Apache-2.0 AND MIT"
-license-files = ["LICENSE", "NOTICE", "vendor/LICENSE.pi-mono", "vendor/README.md"]
+license-files = ["LICENSE", "NOTICE", "vendor/LICENSE.pi-mono", "vendor/LICENSE.learn-claude-code", "vendor/LICENSE.openclaw", "vendor/README.md"]
 readme = "README.md"
 
 [project.optional-dependencies]

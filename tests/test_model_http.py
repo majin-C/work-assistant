@@ -80,3 +80,19 @@ def test_provider_native_tool_calls_keep_id_and_arguments(monkeypatch):
     assert llm.request([{"role": "user", "content": "处理消息"}], tools=schema) == {
         "role": "assistant", "content": "", "tool_calls": calls,
     }
+
+
+def test_context_length_rejection_keeps_type_without_exposing_provider_body(monkeypatch):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(400, json={"error": {
+            "code": "context_length_exceeded", "message": "maximum context length; private text",
+        }})
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setattr(llm, "OpenAI", partial(OpenAI, http_client=httpx.Client(transport=httpx.MockTransport(respond))))
+    with pytest.raises(llm.ContextTooLong) as raised:
+        llm.request([{"role": "user", "content": "请求"}])
+    assert "private text" not in str(raised.value) and len(calls) == 1

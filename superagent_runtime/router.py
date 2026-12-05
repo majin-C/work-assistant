@@ -1,6 +1,7 @@
 """规则入口与持久化主会话，协调器模型通过工具提交实际路由决定。"""
 
 import json
+import time
 import uuid
 
 from .messages import Message, message_time, message_view, reply_context
@@ -39,16 +40,26 @@ class Router:
 
         at = message_time(message["at"])
 
+        dream_command = not steer_now and message["text"].strip() == "/dream"
         target = message.get("reply_to_task_id")
-        if target and not db.execute("SELECT 1 FROM sessions WHERE id=? AND parent=?", (target, chat_sid)).fetchone():
-            raise KeyError(target)
+        dream_reference = False
+        if target and not dream_command:
+            target_row = db.execute("SELECT role FROM sessions WHERE id=? AND parent=?", (target, chat_sid)).fetchone()
+            if target_row is None:
+                raise KeyError(target)
+            # 回复整理结果仍可作为新的聊天输入，不能插进只运行一次的 Dream 会话。
+            dream_reference = target_row["role"] == "dream"
+            if dream_reference:
+                target = None
         history = []
         if chat_type == "group":
             rows = db.execute("SELECT payload,at FROM messages WHERE sid=? AND state='done' ORDER BY seq DESC LIMIT 10", (chat_sid,)).fetchall()
             history = [message_view(json.loads(row["payload"]), row["at"]) for row in reversed(rows)]
         # 飞书入站时已登记消息 ID，标准化只补齐同一行，避免维护两份消息及映射表。
         trigger = previous["id"] if previous else uuid.uuid4().hex
-        body = {"trigger_id": trigger, "message": message_view(message, at),
+        # 使用宿主的入库时间统一不同运行库的证据时序。飞书先收原始事件，再异步路由。
+        received_ns = json.loads(previous["body"])["received_ns"] if previous and previous["body"] else time.time_ns()
+        body = {"trigger_id": trigger, "received_ns": received_ns, "message": message_view(message, at),
                 "group_history": history, "segments": message.get("segments")}
         if steer_now:
             # 指令由飞书网关识别并保留在持久路由输入里，模型只判断它属于哪个任务。
@@ -56,13 +67,25 @@ class Router:
         reference = reply_context(db, chat_sid, message, trigger)
         if reference:
             body["replies_to"] = reference
-        active = bool(target or chat_type == "direct" or message.get("mentions_agent"))
+        active = bool(dream_command or dream_reference or target or chat_type == "direct" or message.get("mentions_agent"))
         if previous is None:
             db.execute("INSERT INTO messages(id,source,chat_type,chat_id,message_id) VALUES(?,?,?,?,?)",
                        (trigger, message["source"], chat_type, chat_id, message["message_id"]))
         db.execute("""UPDATE messages SET sid=?,payload=?,at=?,body=?,routing_state=?,state='done'
                       WHERE id=?""", (chat_sid, pack(message), at, pack(body), "pending" if active else "observed", trigger))
-        if steer_now and message["text"] == "/立即":
+        if dream_command:
+            task_sid, turn = self.store.new_dream(db, parent=chat_sid, trigger=trigger)
+            decision = {"ticket_id": task_sid, "turn_id": turn, "trigger_id": trigger}
+            db.execute("UPDATE messages SET routing_state='assigned',task_sid=?,decision=? WHERE id=?",
+                       (task_sid, pack(decision), trigger))
+            self.store.event(db, chat_sid, "message.routed", decision)
+            if previous and previous["raw"] is not None and message["source"] == "feishu":
+                self.reply(db, trigger, "已创建 Dream 任务，正在排队。")
+            response = {"action": "replied", "task_id": task_sid, "trigger_id": trigger, "turn_id": turn}
+        elif steer_now and dream_reference:
+            self.reject(db, trigger, "Dream 任务不接收插话。要重新整理，请发送 /dream。")
+            response = {"action": "rejected", "trigger_id": trigger}
+        elif steer_now and message["text"] == "/立即":
             self.reject(db, trigger, "未插话。请在 /立即 后写上要补充的内容。")
             response = {"action": "rejected", "trigger_id": trigger}
         elif target:
@@ -109,7 +132,8 @@ class Router:
         feishu = row["source"] == "feishu" and row["raw"] is not None
         delivery = "steer"
         if task_sid:
-            task = db.execute("SELECT state,title FROM sessions WHERE id=? AND parent=?", (task_sid, row["sid"])).fetchone()
+            task = db.execute("SELECT state,title FROM sessions WHERE id=? AND parent=? AND role='worker'",
+                              (task_sid, row["sid"])).fetchone()
             if task is None:
                 raise ValueError("目标任务不属于当前聊天")
             if task["state"] == "stopped":

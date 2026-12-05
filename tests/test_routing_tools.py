@@ -135,6 +135,27 @@ def test_worker_context_resources_and_file_tools_are_isolated(tmp_path):
     assert "Session" in box.execute("skill", "skill", '{"name":"workspace"}')["text"]
 
 
+def test_read_pages_reassemble_long_lines_and_continues_until_eof(tmp_path):
+    store = Store(tmp_path / "db")
+    seed(Router(store), "A", "分页读取")
+    ctx = Turn(Lease(store, "turns", store.claim("turns", 30), 30))
+    box = Toolbox(ctx, "worker")
+    lines = ["", "一" * 130_001, *["正常行" * 200] * 120, "END"]
+    (box.builtins.directory / "data.txt").write_text("\n".join(lines), encoding="utf-8")
+    offset, column, recovered = 1, 0, {}
+    for page in range(8):
+        result = box.execute(f"read-{page}", "read", json.dumps(
+            {"file_path": "data.txt", "offset": offset, "column": column}))
+        assert len(result["text"]) <= 64_000
+        for line in result["text"].splitlines():
+            number, content = line.split(": ", 1)
+            recovered[int(number)] = recovered.get(int(number), "") + content
+        offset, column = result["next_offset"], result["next_column"]
+        if offset is None:
+            break
+    assert offset is None and list(recovered.values()) == lines
+
+
 def test_route_tool_replay_keeps_one_task_and_fences_old_writer(tmp_path):
     store = Store(tmp_path / "db")
     accepted = Router(store).accept(message("new", "创建测试任务"))

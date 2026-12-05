@@ -11,3 +11,19 @@ The Python port declares the MIT license and mirrors pi-mono:
 https://github.com/badlogic/pi-mono
 See vendor/LICENSE.pi-mono for the upstream license and vendor/README.md for
 the copied components, provenance and local changes. This is not an official Pi release.
+
+Context compaction in superagent_runtime/context_compact.py adapts the s08 rules of
+shareAI-lab/learn-claude-code at commit 448c75bb596917ad196cc1fb7558f459c5c50fdd:
+https://github.com/shareAI-lab/learn-claude-code/tree/448c75bb596917ad196cc1fb7558f459c5c50fdd/s08_context_compact
+Copyright (c) 2024 shareAI Lab. See vendor/LICENSE.learn-claude-code for the MIT license.
+The adaptation uses Pi message types, per-session workspace archives and SQLite checkpoints.
+
+The Dream ranking in superagent_runtime/dream_ranking.py adapts the memory-core
+scoring rules from OpenClaw at bd270854eac071db992bf58c091bacc2b5024777.
+https://github.com/openclaw/openclaw/tree/bd270854eac071db992bf58c091bacc2b5024777/extensions/memory-core/src
+Copyright (c) 2026 OpenClaw Foundation. See vendor/LICENSE.openclaw.
+
+The active memory trigger score and BM25 normalization adapt OpenClaw at
+bd69b58c90cbe2997d3bf4e4f9ab7a2ad767b420. The multilingual patterns in
+superagent_runtime/recall_intent.py adapt OpenClaw's extensions/active-memory/escalation.ts
+at fc1600937b4c047d6f3e449b0324b298678d655d under the same MIT license.
