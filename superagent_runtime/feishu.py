@@ -97,7 +97,18 @@ class FeishuGateway:
         text = json.loads(message["content"])["text"]
         if not isinstance(text, str):
             raise ValueError("飞书消息的文本字段必须是字符串")
-        mentions = message.get("mentions") or []
+        mentions = message.get("mentions")
+        if mentions is None:
+            mentions = []  # 平台允许普通消息省略提及列表，或显式传入空值。
+        # 异常提及和超范围时间戳都是单条入站数据错误，让路由按既有 failed 流程结算。
+        if not isinstance(mentions, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("id"), dict) for item in mentions
+        ):
+            raise ValueError("飞书消息的 mentions 格式无效")
+        try:
+            created_at = datetime.fromtimestamp(int(message["create_time"]) / 1000, timezone.utc)
+        except (OSError, OverflowError) as exc:
+            raise ValueError("飞书消息时间超出支持范围") from exc
         bot_keys = [item["key"] for item in mentions if item["id"].get("open_id") == self.api.bot_id]
         # 飞书原始文本使用占位符。用事件里的机器人身份识别真正的 @，并允许它在指令前或后。
         command = text.lstrip()
@@ -127,7 +138,7 @@ class FeishuGateway:
         return Message(
             message_id=message["message_id"], chat_id=message["chat_id"], chat_type=chat_type,
             sender_id=event["sender"]["sender_id"]["open_id"], text=text,
-            source="feishu", at=datetime.fromtimestamp(int(message["create_time"]) / 1000, timezone.utc),
+            source="feishu", at=created_at,
             meta={"parentId": message.get("parent_id"), "rootId": message.get("root_id"),
                   "threadId": message.get("thread_id")},
             mentions_agent=bool(bot_keys), reply_to_task_id=parent["task_sid"] if parent else None,

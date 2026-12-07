@@ -1,4 +1,4 @@
-"""用真实 Linux 容器核对工具结果。可选的第二个用例同时访问 DeepSeek。"""
+"""使用真实本机作业核对文本统计；第二个用例可选接入 DeepSeek。"""
 
 import os
 from pathlib import Path
@@ -6,17 +6,15 @@ from pathlib import Path
 import pytest
 from dotenv import load_dotenv
 
-from superagent_runtime import Store, chat_agent, docker_tool, llm, router_agent, run_worker
+from superagent_runtime import Store, chat_agent, sandbox_tool, llm, router_agent, run_worker
 from superagent_runtime.router import Router
 
 
-@pytest.mark.parametrize("real_model", [False, True], ids=["docker", "docker-deepseek"])
-def test_segment_analysis_in_real_containers(tmp_path, monkeypatch, real_model):
-    # 显式开启的联调依赖必须工作；镜像或服务失败会让该次验收失败。
-    flag = "SUPERAGENT_TEST_DEEPSEEK" if real_model else "SUPERAGENT_TEST_DOCKER"
-    if os.getenv(flag) != "1":
-        pytest.skip(f"设置 {flag}=1 可运行此联调")
+@pytest.mark.parametrize("real_model", [False, True], ids=["local", "local-deepseek"])
+def test_segment_analysis_in_tool_worker(tmp_path, monkeypatch, real_model):
     if real_model:
+        if os.getenv("SUPERAGENT_TEST_DEEPSEEK") != "1":
+            pytest.skip("设置 SUPERAGENT_TEST_DEEPSEEK=1 可运行此联调")
         # 显式开启实机联调时，使用与 CLI 一致的项目凭证文件。
         load_dotenv(Path(__file__).resolve().parents[1] / ".env")
         assert os.getenv("DEEPSEEK_API_KEY", "").strip(), "真实模型联调需要 DEEPSEEK_API_KEY"
@@ -37,7 +35,6 @@ def test_segment_analysis_in_real_containers(tmp_path, monkeypatch, real_model):
 
         monkeypatch.setattr(llm, "request", model)
 
-    docker_tool.prepare_image()
     store = Store(tmp_path / "chat.db")
     router = Router(store)
     accepted = router.accept({
@@ -49,9 +46,9 @@ def test_segment_analysis_in_real_containers(tmp_path, monkeypatch, real_model):
     with store.connection() as db:
         task = db.execute("SELECT task_sid FROM messages WHERE id=?", (accepted["trigger_id"],)).fetchone()[0]
     assert task
-    # 模拟每个阶段由重新打开数据库的进程领取，实际容器输入包含空段和 Unicode 分行符。
+    # 每个阶段重新打开数据库，工具输入包含空段和 Unicode 分行符。
     assert run_worker(store, chat_agent.run_turn, once=True)
-    assert run_worker(Store(store.path), tools=docker_tool.TOOLS, once=True)
+    assert run_worker(Store(store.path), tools=sandbox_tool.TOOLS, once=True)
     assert run_worker(Store(store.path), chat_agent.run_turn, once=True)
     events = store.events(router.conversation("direct", "local"))
     # Worker 的协调报告也使用任务级进度事件；这里只核对工具检查点的数值进度。

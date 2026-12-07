@@ -24,11 +24,13 @@ Worker 初始输入包含 `ticket_id`、`trigger_id`、所属聊天 `thread`、�
 | `bash` | 必填 `description: string`、`command: string`；`timeoutMs: int=300000`，1–300000；`workdir: string=null`；`run_in_background: bool=false` | `job_id`、`type`、`state`；完成后带 `result`，其中含 `stdout`、`stderr`、`exit_code`、`timed_out`；宿主运行失败时带 `error`。后台模式立即返回；前台最多等待 5 秒，未结束则返回 Job ID，之后单独通知。命令最长 16,384 字符。 |
 | `job_list` | `{}` | `items`：当前 Session 的作业 ID、类型、状态，以及已有的结果、错误、进度。 |
 | `job_output` | `job_id: string`；`wait: bool=false`；`timeout_ms: int=5000`，0–5000 | 指定 Job 的状态、已有完整输出、错误、进度。可等待最多 5 秒。本实现读取已保存的输出，不提供 DSH 的增量输出游标。 |
-| `job_kill` | `job_id: string`，可选 `reason: string` | 返回取消后的状态及原因。已结束的作业返回原状态，等待人工确认的作业保持 `review`。取消执行中的作业时，先使旧执行者失效，再终止对应 Shell 容器。 |
+| `job_kill` | `job_id: string`，可选 `reason: string` | 返回取消后的状态及原因。已结束的作业返回原状态，等待人工确认的作业保持 `review`。取消执行中的作业时，先撤销其本机写回权限，再按保存的沙箱 ID 请求销毁。 |
 
-工作区是数据库旁的 `workspaces/<session_id>`，模型使用相对路径或 `/workspace/...`。`bash` 可创建和修改工作区文件。容器内有 Python、Bash 和镜像自带命令；禁网，无法访问宿主项目、凭证或其他任务工作区。资源限制固定为 0.5 CPU、128 MiB 内存、32 个进程。Shell 标准输出和错误各保留最后 64,000 字符。
+工作区是数据库旁的 `workspaces/<session_id>`，模型使用相对路径或 `/workspace/...`。`bash` 认领后上传当前 Session 的普通文件与目录，在临时 E2B Linux 沙箱运行命令。支持空目录、二进制文件、重命名和删除。链接、Windows 重解析点、特殊文件及 Windows 路径重名会被拒绝。资源与系统命令来自 E2B 的 `base` 模板。作业使用非特权账户运行，关闭公网入站和互联网出站，凭证留在本机。标准输出和错误各保留最后 64,000 字符。
 
-Shell 的恢复策略为 `never`：工具进程在运行中失联、实际执行结果未知时，Job 进入 `review`。模型收到核对要求，不能自动另起相同命令重试。后台通知本身持久化为原 Session 的新轮次；已经在前一轮读取并汇报过的结果会过滤重复通知。
+同一 Session 的 Bash 按顺序执行。已确认的命令退出（包括非零退出与超时）会尝试提交实际产生的工作区变更。锁文件位于 `workspaces/.<session_id>.lock`；本机提交者应持同一把 `FileLock`，在锁内核对原文字节和路径是否存在，再原子替换单个文件。应用会先校验该批次所有目标，保留只在本机发生变化的文件。发生冲突时保留本机版本以及 `sandbox-jobs/<job_id>/` 中的输入、远端输出和变更清单。 [FileLock 文件锁说明](https://py-filelock.readthedocs.io/en/latest/concepts.html)
+
+进程失联、结果未知、回写冲突或中途失败时，Job 进入 `review`，暂停该 Session 中排在后面的 Bash。进度会保留已经取得的沙箱 ID、远端进程 ID 和最后阶段。下载中断时，已收到的字节保存在 `output.zip.part`。完整接收并刷盘后，归档才命名为 `output.zip`。可用暂存清单核查已替换的路径，再通过运行库的 `Store.resolve(turn, key, value)` 提交人工核对结论。作业不会自动重跑。后台通知持久化为原 Session 的新轮次；已在前一轮读取并汇报的结果会过滤重复通知。
 
 ## 主动整理上下文
 
@@ -66,7 +68,7 @@ Shell 的恢复策略为 `never`：工具进程在运行中失联、实际执行
 | `orchestrator_ticket_note` | `ticket_id`、`text`，1–1000 字 | 保存备注并送入目标任务收件箱；返回任务 ID、当前状态、登记结果。备注后续轮次以静默上下文处理。 |
 | `orchestrator_thread_unsubscribe` | `thread`，当前聊天的内部 Session ID | 解除该聊天的上下文订阅，返回 `removed`、`thread`。 |
 
-`stop` 取消数据库执行权，Shell 工具进程检测失权后停止容器。对其他已经发生的副作用不做撤销。已分配输入不能被 Router 直接改成另一个目标，必须先由 Worker 退回。
+`stop` 撤销数据库执行权，Shell 工具进程检测失权后请求销毁 E2B 沙箱。已分配输入需要由 Worker 退回，之后可由 Router 重新分派。
 
 ## Worker 协调工具
 
@@ -80,7 +82,7 @@ Shell 的恢复策略为 `never`：工具进程在运行中失联、实际执行
 
 当前 thread 指本聊天，不是跨聊天订阅或 GitHub 讨论串。Router 可以看同聊天任务摘要以完成协调；Worker 不获得其他任务的业务上下文。
 
-Worker 另有 `analyze_text({})`，沿用项目已有的 Docker 分段统计。原文直接读取当前轮次已入库的 `segments`，未提供分段时读取当前消息文本；模型不需要重传原文，避免特殊换行符被改写。结果为 `completed_segments`、`non_empty_lines`。作业检查点及纯计算安全重跑行为保持不变。
+Worker 的 `analyze_text({})` 在本机工具进程中逐段统计非空行。程序直接读取当前轮次已入库的 `segments`，未提供分段时读取当前消息文本，保留原始空白和换行。结果为 `completed_segments`、`non_empty_lines`，接管时从下一未提交段续跑。
 
 ## 持久化与错误处理
 

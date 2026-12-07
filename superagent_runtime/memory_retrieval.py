@@ -60,16 +60,22 @@ class EmbeddingEndpoint:
             raise EmbeddingUnavailable("embedding_configuration_missing")
         try:
             report = json.loads(Path(report_path).read_text(encoding="utf-8"))
-            threshold = float(report["threshold"])
-            if (report["model"] != model or report["revision"] != revision or report["controlled_embedding"]
-                    or not 0 < threshold <= 1):
+            threshold = report["threshold"]
+            # 严格区分 JSON 布尔值、数值和字符串；只允许实际服务的同版本标定报告。
+            if (report["model"] != model or report["revision"] != revision or report["controlled_embedding"] is not False
+                    or type(threshold) not in (int, float) or not 0 < threshold <= 1):
                 raise EmbeddingUnavailable("embedding_calibration_mismatch")
         except (OSError, ValueError, KeyError, TypeError):
             raise EmbeddingUnavailable("embedding_calibration_unavailable") from None
         return cls(url, model, threshold, revision=revision)
 
     def embed(self, values, timeout):
-        parsed = urlsplit(self.url)
+        # urlsplit 延迟到读取 port 时才校验端口。配置错误统一交由上层记录为不可用。
+        try:
+            parsed = urlsplit(self.url)
+            _ = parsed.port
+        except ValueError as exc:
+            raise EmbeddingUnavailable("embedding_endpoint_invalid") from exc
         local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
         key = os.getenv("MEMORY_EMBEDDING_API_KEY", "").strip()
         if not parsed.hostname or parsed.scheme not in {"http", "https"} or parsed.username:

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from dotenv import load_dotenv
 
 from superagent_runtime import Store, memory
-from superagent_runtime.docker_tool import prepare_image
+from superagent_runtime.sandbox_tool import require_e2b_key
 from superagent_runtime.memory_retrieval import MAX_RECALL_ENTRIES, EmbeddingUnavailable
 
 from .dataset import DATA, VERSION, load_dataset, questions
@@ -174,7 +174,7 @@ def parser():
     opts.add_argument("--split", choices=("all", "development", "test"), default="all")
     opts.add_argument("--variants", choices=("ordinary", "all"), default="all")
     opts.add_argument("--arm", action="append", choices=ARMS)
-    opts.add_argument("--real-jobs", action="store_true", help="在受控模型下也运行真正 Docker Job")
+    opts.add_argument("--real-jobs", action="store_true", help="在受控模型下也运行真实 E2B Bash 作业")
     opts.add_argument("--workers", type=int, default=1)
     opts.add_argument("--lock", type=Path, help="通过校准产生的 calibration.json")
     opts.add_argument("--embedding-url")
@@ -187,12 +187,14 @@ def parser():
 
 def build_endpoint(args):
     lock = json.loads(args.lock.read_text(encoding="utf-8")) if args.lock else {}
+    # 显式指定的锁文件必须是完整报告。Python 会把 True 与 1 当作相等，先检查 JSON 类型。
+    if args.lock and (not isinstance(lock, dict) or type(lock.get("controlled_embedding")) is not bool
+                      or type(lock.get("threshold")) not in (int, float)):
+        raise ValueError("校准报告必须包含布尔型 controlled_embedding 和数值型 threshold")
     url = args.embedding_url or os.getenv("MEMORY_EMBEDDING_BASE_URL")
     model = args.embedding_model or os.getenv("MEMORY_EMBEDDING_MODEL")
     revision = args.embedding_revision or os.getenv("MEMORY_EMBEDDING_MODEL_REVISION")
     threshold = args.threshold if args.threshold is not None else lock.get("threshold")
-    if lock and (model != lock.get("model") or revision != lock.get("revision") or threshold != lock.get("threshold")):
-        raise ValueError("当前嵌入模型、版本或阈值与校准报告不一致")
     if lock and lock.get("dataset") != VERSION:
         raise ValueError("测试集版本与阈值校准版本不一致")
     if lock and lock.get("controlled_embedding") and args.mode == "live":
@@ -205,7 +207,12 @@ def build_endpoint(args):
         raise ValueError("阈值必须在 (0,1] 中")
     if url and not revision:
         raise ValueError("真实嵌入需提供可追溯的 --embedding-revision")
-    return endpoints(args.mode, url, model, threshold, revision=revision or ""), revision, lock
+    # 校准记录实际端点的名称；离线模拟器自带模型名，调用方无需重复传入。
+    endpoint = endpoints(args.mode, url, model, threshold, revision=revision or "")
+    if lock and (endpoint.model != lock.get("model") or revision != lock.get("revision")
+                 or threshold != lock["threshold"] or isinstance(endpoint, ControlledEmbedding) != lock["controlled_embedding"]):
+        raise ValueError("当前嵌入模型、模式、版本或阈值与校准报告不一致")
+    return endpoint, revision, lock
 
 
 def main(argv=None):
@@ -235,7 +242,7 @@ def main(argv=None):
         case["category"] == "experience" and (not args.case or case["id"] in args.case) for case in cases.values()
     ):
         try:
-            prepare_image()
+            require_e2b_key()
         except RuntimeError as exc:
             failed_preflight = str(exc)
 

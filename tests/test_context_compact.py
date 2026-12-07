@@ -19,6 +19,18 @@ def batch(number, text):
     ]
 
 
+def test_reopening_a_tool_archive_keeps_the_exact_preview(tmp_path):
+    """重新压缩归档时应复用原文件。预览字符预算包含原工具输出里的每一个回车。"""
+    compact = ContextCompactor(tmp_path)
+    original = "甲\r\n乙\r丙\n丁结束"
+    result = batch(1, original)[1]
+    first = compact.preview_result(result, 7)
+    compact.replace_result(result, first)
+    assert original[:7] in first
+    assert compact.preview_result(result, 7) == first
+    assert compact.persisted_path(first).read_bytes() == original.encode()
+
+
 def assert_tool_pairs(messages):
     # 以工具调用 ID 检查实际协议，覆盖一条 assistant 产生多个独立结果的 Pi 格式。
     calls, results = set(), set()

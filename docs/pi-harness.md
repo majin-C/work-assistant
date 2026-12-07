@@ -14,7 +14,7 @@ flowchart LR
     A --> M[DeepSeekProvider 协议适配]
     M --> D[llm.request / DeepSeek HTTP]
     A --> T[Pi AgentTool]
-    T --> B[Toolbox / 协调工具 / Docker Jobs]
+    T --> B[Toolbox / 协调工具 / E2B Bash Job]
     A --> P[s08 四步上下文整理]
     P --> F[Session 工作区原文归档]
     P --> D
@@ -25,7 +25,7 @@ flowchart LR
 
 - Pi 决定模型响应后是否调用工具、如何验证参数、怎样组织工具结果和继续请求模型。已删除原来的手写循环。一个轮次最多进行 12 次普通模型请求，压缩请求另计。
 - `DeepSeekProvider` 是 Pi 的模型协议接口，将 Pi 消息转换为现有 HTTP 传输格式。HTTP 传输仍使用项目已安装的 OpenAI SDK，保留原来的凭证、模型、错误清理和两次尝试总预算。当前不推送 token 或推理内容事件。
-- 各角色继续只注册自己的 Toolbox 工具。Pi 自带的宿主机文件写入、编辑和 Bash 工具没有注册；命令执行仍通过已有的 Docker 沙箱与 Job 状态机。
+- 各角色通过自己的 Toolbox 授权工具。命令由 Job 状态机登记并交给 E2B，输出按 Session 工作区提交。
 - Worker 进程可以处理不同 Session。每个逻辑 Session 在 `agent_contexts` 中保存自己的消息视图，同一 Session 的业务轮次由原队列规则串行处理。Worker 后续输入不再额外拼接最近五轮结果，历史模型消息由 Pi 上下文承接。
 
 ## 检查点与中断时间轴
@@ -36,7 +36,8 @@ flowchart LR
 | `pi.context` | 本轮开始时的模型上下文基线，保存到 `steps` | 重领时使用冻结基线，防止把本轮已写入的最终上下文再次拼进去。 |
 | `pi.inbox.N` | 冻结该模型边界读取的插话，并完成任务归属判断 | 重放旧边界时复用已有输入，新插话留到下一边界或下一轮次。 |
 | `pi.prepare.N` | 四步整理后的消息视图及归档路径，手动请求也在这里处理 | 已提交裁剪和摘要直接复用，摘要失败保留此前 Session 上下文。 |
-| `pi.reactive.N`、`pi.model.N.retry`，仅 API 拒绝长度时 | 一次补救压缩及重试结果 | 首次长度拒绝也保存为模型步骤结果，恢复时直接重放补救路径。 |
+| `pi.archive.N` | 本次模型请求要补入的归档证据和来源 | 已冻结的证据直接复用。若模型调用尚未提交，重试仍收到同样的证据。 |
+| `pi.reactive.N`、`pi.archive.N.retry`、`pi.model.N.retry`，仅 API 拒绝长度时 | 一次补救压缩、重新找回的证据及重试结果 | 首次长度拒绝也保存为模型步骤结果，恢复时直接重放补救路径。 |
 | `pi.model.N` | 系统提示、规范化模型消息、完整工具 schema，以及模型结果 | 已完成请求不重复发送；请求已发出而尚未保存时可能重发。 |
 | `pi.tool.N.M` | 原工具步骤结果，或等待型 Job 与 `waiting` 状态 | 已完成工具复用；等待型 Job 完成后重领本轮。Bash 结果未知继续遵守 `never` 策略，进入 review。 |
 | `pi.commit` | 最终模型视图与 `agent_contexts` 在同一租约事务提交 | 若这里之后、turn.done 之前退出，仍从 `pi.context` 基线重放已保存步骤，不重复追加消息。 |
@@ -60,3 +61,9 @@ Router 与 Worker 均提供无参数的 `compact` 工具，整个工具批次的
 模型明确返回上下文超长时，`llm.ContextTooLong` 触发一次 `reactive_compact`。归档后总结旧历史，并保留最近五条消息及其完整工具批次。同一步第二次仍超长时向运行库结算失败。HTTP 原始错误正文会被清理。
 
 归档位于数据库旁 `workspaces/<sid>/.transcripts/*.jsonl`，工具全文位于 `.task_outputs/tool-results/*.txt`，模型可以使用 `read` 按工作区相对路径读取。文件采用 UUID 名称防止覆盖，写入完成后再提交检查点。完整消息、轮次和步骤继续保存在 SQLite。摘要失败时旧 `agent_contexts` 保留，已经提交的整理与摘要在故障重放中直接复用。
+
+每次主模型调用先压缩，再从当前用户消息、已接收插话及上一批工具结果取检索线索。程序在当前 Session 用 glob 找归档，用 grep 式字面匹配找原文。中文使用二字和三字片段，英文词和标识符按字面匹配。较新归档优先扫描，单文件最多读取 2 MiB，每次最多 4 MiB。只补入相关原文，去掉重复和当前可见内容，最多三段、正文合计最多 900 字符，并附工作区相对路径、物理行号和消息类型。
+
+补入的内容只作为本次模型请求的历史参考，保留工具调用与结果的相邻顺序。没有命中或工作区正忙时，模型依旧收到压缩后的上下文。模型需要更完整证据时仍可以用 `read` 定点查原文。
+
+压缩后对会话事实的回答正确性，以及计入摘要和读档后续请求的 token 用量，通过真实模型与完整历史组作配对比较。 [上下文压缩评测](../evals/context_compaction/README.md)

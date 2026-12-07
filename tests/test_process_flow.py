@@ -16,8 +16,8 @@ from superagent_runtime import Store
 
 
 @pytest.mark.skipif(
-    os.getenv("SUPERAGENT_TEST_DOCKER") != "1" or os.getenv("SUPERAGENT_TEST_DEEPSEEK") != "1",
-    reason="完整服务联调需要同时开启真实 Docker 和 DeepSeek 测试",
+    os.getenv("SUPERAGENT_TEST_E2B") != "1" or os.getenv("SUPERAGENT_TEST_DEEPSEEK") != "1",
+    reason="完整服务联调需要同时开启真实 E2B 和 DeepSeek 测试",
 )
 def test_demo_processes_route_execute_and_reply(tmp_path):
     project = Path(__file__).resolve().parents[1]

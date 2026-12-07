@@ -2,7 +2,6 @@
 
 import json
 import os
-import subprocess
 import threading
 import time
 
@@ -10,7 +9,7 @@ import pytest
 from PIL import Image
 
 from superagent_runtime import Store, chat_agent, llm, router_agent, run_worker
-from superagent_runtime import docker_tool
+from superagent_runtime import sandbox_tool
 from superagent_runtime.agent_tools import Toolbox
 from superagent_runtime.router import Router
 from superagent_runtime.runtime import Lease, Turn, finish_turn
@@ -303,9 +302,19 @@ def test_router_consumes_already_observed_job_notification_silently(tmp_path, mo
         assert row["state"] == "done" and json.loads(row["output"]) == {"silent": True}
 
 
-@pytest.mark.skipif(os.getenv("SUPERAGENT_TEST_DOCKER") != "1", reason="真实 Docker 工具测试需显式开启")
+@pytest.mark.skipif(os.getenv("SUPERAGENT_TEST_E2B") != "1", reason="真实 E2B 工具测试需显式开启")
 def test_seven_builtins_execute_in_real_sandbox(tmp_path):
-    docker_tool.prepare_image()
+    from dotenv import load_dotenv
+    from e2b import Sandbox, SandboxNotFoundException
+
+    load_dotenv()
+    sandbox_tool.require_e2b_key()
+
+    def assert_destroyed(sandbox_id):
+        # 只接受服务明确报告沙箱不存在，连接错误会让验收失败。
+        with pytest.raises(SandboxNotFoundException):
+            Sandbox.get_info(sandbox_id, request_timeout=10)
+
     store = Store(tmp_path / "db")
     seed(Router(store), "shell", "执行工作区文件操作")
     ctx = Turn(Lease(store, "turns", store.claim("turns", 30), 30))
@@ -315,10 +324,12 @@ def test_seven_builtins_execute_in_real_sandbox(tmp_path):
         "run_in_background": True, "timeoutMs": 5000,
     }))
     assert created["state"] == "ready"
-    assert run_worker(store, tools=docker_tool.TOOLS, once=True)
+    assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
     output = box.execute("shell.output", "job_output", json.dumps({"job_id": created["job_id"]}))
     assert output["state"] == "done" and output["result"]["exit_code"] == 0
-    assert output["result"]["stdout"].strip() == "65534"
+    assert output["result"]["stdout"].strip().isdigit()
+    assert int(output["result"]["stdout"]) > 0
+    assert_destroyed(output["progress"]["sandbox_id"])
     text = box.execute("shell.read", "read", '{"file_path":"result.txt"}')
     assert text["text"] == "1: first\n2: second"
     assert len(box.execute("shell.list", "job_list", '{}')["items"]) == 1
@@ -326,37 +337,39 @@ def test_seven_builtins_execute_in_real_sandbox(tmp_path):
     Image.new("RGB", (20, 10), "blue").save(box.builtins.directory / "image.png")
     assert box.execute("shell.image", "read_image", '{"file_path":"image.png"}')["image"].startswith("data:image/")
 
-    slow = box.execute("slow.start", "bash", json.dumps({"description": "取消测试", "command": "sleep 20",
-                                                        "run_in_background": True, "timeoutMs": 30_000}))
-    thread = threading.Thread(target=run_worker, args=(store,), kwargs={"tools": docker_tool.TOOLS, "once": True})
-    container = "superagent-shell-" + slow["job_id"]
+    slow = box.execute("slow.start", "bash", json.dumps({"description": "取消测试", "command": "printf cancel > cancelled.txt; sleep 60",
+                                                        "run_in_background": True, "timeoutMs": 70_000}))
+    followup = box.execute("followup.start", "bash", json.dumps({
+        "description": "读取前一个作业保存的文件",
+        "command": "test -z \"$E2B_API_KEY\" && test ! -e cancelled.txt && python3 -c \"print(open('result.txt').read())\"",
+        "run_in_background": True,
+    }))
+    thread = threading.Thread(target=run_worker, args=(store,), kwargs={"tools": sandbox_tool.TOOLS, "once": True})
     thread.start()
     try:
-        # Job 领取发生在启动容器之前。等 Docker 确认容器已运行，才能证明取消真的终止了进程。
-        deadline = time.monotonic() + 10
+        # 持久进度需确认远程命令已派发，随后的同 Session Job 必须仍在排队。
+        deadline = time.monotonic() + 25
         while True:
-            inspected = subprocess.run(["docker", "container", "inspect", container], capture_output=True, timeout=5)
-            if inspected.returncode == 0:
-                details = json.loads(inspected.stdout)[0]
-                if details["State"]["Running"]:
-                    break
-            assert time.monotonic() < deadline, "未观察到运行中的后台容器"
+            current = box.builtins.job(slow["job_id"])
+            if current.get("progress", {}).get("phase") == "running":
+                break
+            assert current["state"] not in {"done", "failed", "review"}, current
+            assert time.monotonic() < deadline, "未观察到运行中的 E2B 沙箱"
             time.sleep(0.1)
-        # 核对 Docker 实际应用的限制，防止仅验证命令行含参而遗漏运行时配置。
-        config = details["HostConfig"]
-        assert config["NetworkMode"] == "none" and config["ReadonlyRootfs"]
-        assert config["NanoCpus"] == 500_000_000 and config["Memory"] == 128 * 1024**2 and config["PidsLimit"] == 32
-        assert details["Config"]["User"] == "65534:65534"
-        assert [(m["Type"], m["Destination"]) for m in details["Mounts"]] == [("bind", "/workspace")]
+        sandbox_id = current["progress"]["sandbox_id"]
+        assert Sandbox.get_info(sandbox_id, request_timeout=10).sandbox_id == sandbox_id
+        assert not run_worker(store, tools=sandbox_tool.TOOLS, once=True)
         cancelled = box.execute("slow.kill", "job_kill", json.dumps({"job_id": slow["job_id"], "reason": "测试取消"}))
         assert cancelled["state"] == "failed" and cancelled["error"] == "测试取消"
     finally:
-        thread.join(12)
+        thread.join(20)
     assert not thread.is_alive()
-    # 通过成功的查询确认此 Job 对应容器已移除，避免将引擎连接失败误判为清理成功。
-    remaining = subprocess.run(["docker", "ps", "--all", "--filter", f"name={container}", "--format", "{{.Names}}"],
-                               capture_output=True, text=True, timeout=5, check=True)
-    assert container not in remaining.stdout.splitlines()
+    assert_destroyed(sandbox_id)
+    assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
+    later = box.builtins.job(followup["job_id"])
+    assert later["state"] == "done" and later["result"]["exit_code"] == 0, later
+    assert later["result"]["stdout"].strip() == "first\nsecond"
+    assert_destroyed(later["progress"]["sandbox_id"])
 
 
 @pytest.mark.skipif(os.getenv("SUPERAGENT_TEST_DEEPSEEK") != "1", reason="真实模型纠错测试需显式开启")

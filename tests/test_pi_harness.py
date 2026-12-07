@@ -75,6 +75,113 @@ def contexts(store, sid):
         return json.loads(row[0]) if row else []
 
 
+def archive_evidence(messages):
+    """证据只出现在本次出站请求的参考消息里。"""
+    for message in messages:
+        if (message["role"] == "user" and isinstance(message["content"], str)
+                and message["content"].startswith('{"session_archive_evidence":')):
+            return json.loads(message["content"])["session_archive_evidence"]
+    return []
+
+
+def test_first_request_sees_fact_from_newly_compacted_history(tmp_path, monkeypatch):
+    """复用真实评测问题，验证第 19 条被裁剪后仍能作为原文送进首次模型请求。"""
+    from evals.context_compaction.dataset import QUESTIONS, make_case
+
+    store = Store(tmp_path / "db")
+    sid = store.create_session()
+    case = make_case("message_count", 0)
+    turn = store.submit(sid, {"message": case.prompt(QUESTIONS[0])})
+    with store.transaction() as db:
+        db.execute("INSERT INTO agent_contexts VALUES(?,?,?)", (sid, turn, pack(case.history)))
+    requests = []
+
+    def model(messages, **options):
+        requests.append(messages)
+        evidence = archive_evidence(messages)
+        # 只命中项目名的阶段标题不应挤进补入的证据。
+        [hit] = evidence
+        assert "PASS-7424" in hit["text"] and hit["line"] == 19 and hit["role"] == "user"
+        assert any("messages archived at" in message["content"] for message in messages if message["role"] == "user")
+        return {"role": "assistant", "content": "工单为 PASS-7424"}
+
+    def agent(ctx):
+        return harness.run_loop(ctx, "核对验收", ctx.prompt, Box(ctx), active_request=ctx.prompt["message"])
+
+    monkeypatch.setattr(llm, "request", model)
+    assert run_worker(store, agent, once=True)
+    assert len(requests) == 1 and contexts(store, sid)[-1]["role"] == "assistant"
+    assert "session_archive_evidence" not in pack(contexts(store, sid))
+    with store.transaction() as db:
+        saved = db.execute("SELECT value FROM steps WHERE turn=? AND key='pi.archive.0'", (turn,)).fetchone()[0]
+        assert json.loads(saved) == archive_evidence(requests[0])
+        # 模拟证据已冻结且模型已接收请求、但还没记录完成时崩溃。
+        db.execute("DELETE FROM steps WHERE turn=? AND key IN ('pi.model.0', 'pi.commit')", (turn,))
+        db.execute("UPDATE turns SET state='ready' WHERE id=?", (turn,))
+    archive = tmp_path / "workspaces" / sid / archive_evidence(requests[0])[0]["archive"]
+    archive.unlink()
+    assert run_worker(store, agent, once=True)
+    assert requests[1] == requests[0]
+
+
+def test_tool_result_adds_search_clue_before_next_model_call(tmp_path, monkeypatch):
+    """第一步请求与归档无交集；工具返回新线索后补回原文，原有工具结果仍在队尾。"""
+    store = Store(tmp_path / "db")
+    sid = store.create_session()
+    compactor = harness.ContextCompactor(tmp_path / "workspaces" / sid)
+    compactor.write_transcript([compactor.user_message("预发验收规定使用 PRE-9661。")])
+    requests = []
+
+    def model(messages, **options):
+        requests.append(messages)
+        if len(requests) == 1:
+            assert archive_evidence(messages) == []
+            result = tool()
+            result["tool_calls"][0]["function"]["arguments"] = '{"value":"预发验收"}'
+            return result
+        assert messages[-2]["tool_calls"][0]["id"] == messages[-1]["tool_call_id"]
+        assert archive_evidence(messages)[0]["text"] == "预发验收规定使用 PRE-9661。"
+        return {"role": "assistant", "content": "已找到规则"}
+
+    def agent(ctx):
+        return harness.run_loop(ctx, "核对", ctx.prompt, Box(ctx), active_request=ctx.prompt["message"])
+
+    monkeypatch.setattr(llm, "request", model)
+    store.submit(sid, {"message": "处理本项工作"})
+    assert run_worker(store, agent, once=True)
+    assert len(requests) == 2 and contexts(store, sid)[-1]["role"] == "assistant"
+
+
+def test_context_limit_retry_searches_the_new_reactive_archive(tmp_path, monkeypatch):
+    """第一次模型调用被拒绝后，补救压缩新生成的归档也可查回早期事实。"""
+    store = Store(tmp_path / "db")
+    sid = store.create_session()
+    turn = store.submit(sid, {"message": "先前的交接工单号"})
+    history = [harness.ContextCompactor.user_message("交接工单编号是 PASS-5020。")]
+    history.extend(harness.ContextCompactor.user_message(f"后续日志 {index}") for index in range(7))
+    with store.transaction() as db:
+        db.execute("INSERT INTO agent_contexts VALUES(?,?,?)", (sid, turn, pack(history)))
+    requests = []
+
+    def model(messages, **options):
+        if not options.get("tools"):
+            return {"role": "assistant", "content": "继续核对"}
+        requests.append(messages)
+        if len(requests) == 1:
+            assert not archive_evidence(messages)
+            raise llm.ContextTooLong("模拟服务端拒绝上下文长度")
+        evidence = archive_evidence(messages)
+        assert any(hit["line"] == 1 and "PASS-5020" in hit["text"] for hit in evidence)
+        return {"role": "assistant", "content": "PASS-5020"}
+
+    def agent(ctx):
+        return harness.run_loop(ctx, "核对", ctx.prompt, Box(ctx), active_request=ctx.prompt["message"])
+
+    monkeypatch.setattr(llm, "request", model)
+    assert run_worker(store, agent, once=True)
+    assert len(requests) == 2 and contexts(store, sid)[-1]["role"] == "assistant"
+
+
 def test_pi_loop_replays_after_commit_before_turn_finishes(tmp_path, monkeypatch):
     store = Store(tmp_path / "db")
     sid = store.create_session()

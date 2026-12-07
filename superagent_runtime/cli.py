@@ -34,16 +34,11 @@ def main():
 
         watch_parent()
     if args.role == "demo":
-        from .docker_tool import prepare_image
         from .supervisor import demo_slots, supervise
 
-        # 启动前检查外部依赖，避免多个进程持续失败或接受无法执行的任务。
+        # 聊天需要模型凭证。沙箱凭证只在 Bash 作业使用，纯读取或统计可以独立运行。
         if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
             parser.error("请先设置 DEEPSEEK_API_KEY")
-        try:
-            prepare_image()
-        except RuntimeError as exc:
-            parser.error(str(exc))
         supervise(demo_slots(Store(args.db).path, args.port, args.lease, feishu=args.feishu))
         return
     store = Store(args.db)

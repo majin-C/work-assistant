@@ -9,17 +9,17 @@
 - cases.jsonl 包含 60 道源用例。用户事实、合并、更正、经验、同义改写和无适用记忆各 10 道，每类简单、困难各半。开发集 12 道，留出集 48 道。
 - 24 道源用例带反例断言，其中简单 10 道、困难 14 道。断言引用原始消息或作业，并指定暂存、发布、注入或最终采用阶段。
 - recall.jsonl 从源用例一对一派生，固定正式 Markdown 及版本。大多数有证据的题还带原词题和回顾式改写。gold_sets 可以列出多个最小充分证据组。普通同义改写题保留无原词匹配的子集。
-- full 走消息入口、Worker、Docker 作业和 /dream，再从新会话探测。真实经验题保留来源作业命令、退出码、工作目录、候选、打分和发布。关闭组与开启组使用同一问题、工具集和模型，各有空的探测工作区。
+- full 走消息入口、Worker、E2B Bash 作业和 /dream，再从新会话探测。真实经验题保留来源作业命令、退出码、工作目录、候选、打分和发布。关闭组与开启组使用同一问题、工具集和模型，各有空的探测工作区。
 - recall 固定正式条目、问题、回答提示和预算。包括关闭、旧关键词、OpenClaw 词法、混合、混合加条件深查五组。用 --arm index 可额外启用模型索引参考组。对照时 Worker 的主动记忆搜索保持同样的工具定义，执行时不给记忆内容。
-- controlled 模式下，协议测试使用固定响应，写入及证据仍由真实代码校验。可用 --real-jobs 运行真实 Docker。传入真实嵌入地址时，保留真实向量检索，Worker 和 Dream 仍使用受控响应。
+- controlled 模式下，协议测试使用固定响应，写入及证据仍由真实代码校验。可用 --real-jobs 运行真实 E2B Bash。传入真实嵌入地址时，保留真实向量检索，Worker 和 Dream 仍使用受控响应。
 
 ## 运行
 
-默认使用 Python 3.11 以上和项目依赖。使用真实模式前配置项目 .env 的 DEEPSEEK_API_KEY，并启动 Docker Linux 引擎。经验夹具使用项目的 superagent-tools:2 镜像，命令运行在禁网容器中。向量端点须兼容 OpenAI embeddings API。以下范例用本机 Ollama 和 qwen3-embedding:0.6b，revision 使用本机 ollama list 显示的模型版本 ID。
+默认使用 Python 3.11 以上和项目依赖。在 .env 中配置 DEEPSEEK_API_KEY 后可启用真实模型，真实 Bash 经验题另需 E2B_API_KEY。经验夹具使用临时 E2B 基础沙箱，关闭公网入站和互联网出站。向量端点须兼容 OpenAI embeddings API。以下范例用本机 Ollama 和 qwen3-embedding:0.6b，revision 使用本机 ollama list 显示的模型版本 ID。
 
 ~~~powershell
 python -m evals.memory.run --track full --mode controlled --output eval-results/memory/controlled
-python -m evals.memory.run --track full --mode controlled --real-jobs --case experience_001 --case experience_002 --case experience_006 --output eval-results/memory/docker
+python -m evals.memory.run --track full --mode controlled --real-jobs --case experience_001 --case experience_002 --case experience_006 --output eval-results/memory/e2b
 $embedding = @("--embedding-url", "http://localhost:11434/v1", "--embedding-model", "qwen3-embedding:0.6b", "--embedding-revision", "ollama:ac6da0dfba84")
 python -m evals.memory.run --track calibrate --mode live @embedding --output eval-results/memory/calibration
 $locked = @embedding + @("--lock", "eval-results/memory/calibration/calibration.json")
@@ -28,6 +28,8 @@ python -m evals.memory.run --track full --mode live @locked --case experience_00
 ~~~
 
 --split、--case 和 --variants 可缩小运行范围。--sweep-k 只在开发集比较 2、4、8、12。之后在留出集用同样的向量模型、阈值、字符预算和题面比较选中档与 8。校准报告记录每条开发查询的分数、候选阈值和误注入约束。
+
+离线验证校准流程时，清空嵌入服务配置，在 `controlled` 模式依次执行 `--track calibrate` 和 `--track recall --lock <生成的 calibration.json>`。模拟向量模型的名称由程序填入。复用报告时，实际向量来源、模型名、版本和阈值都须与报告一致。
 
 ## 判分与文件
 

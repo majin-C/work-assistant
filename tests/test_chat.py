@@ -1,4 +1,4 @@
-"""聊天工具循环与故障注入，模型服务和 Docker 命令分别受控。"""
+"""验证聊天工具循环、固定行统计和执行故障恢复。"""
 
 import json
 import multiprocessing
@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from superagent_runtime import Store, chat_agent, docker_tool, llm, run_worker
+from superagent_runtime import Store, chat_agent, sandbox_tool, llm, run_worker
 from superagent_runtime.agent_tools import ScopeJudgment
 from superagent_runtime.examples.demo import stop, wait
 from superagent_runtime.router import Router
@@ -126,23 +126,23 @@ def test_failed_segment_settles_once_and_unblocks_follow_up(tmp_path, monkeypatc
     def count(segment):
         attempts.append(segment)
         if segment == "bad":
-            raise docker_tool.SegmentFailure("工具执行失败")
+            raise RuntimeError("工具执行失败")
         return 1
 
     monkeypatch.setattr(llm, "request", model)
-    monkeypatch.setattr(docker_tool, "count_segment", count)
+    monkeypatch.setattr(sandbox_tool, "count_segment", count)
     assert run_worker(store, chat_agent.run_turn, once=True)
     store.submit(target, {"message": {"message_id": "next", "sender_id": "user", "text": "next"},
                          "group_history": [], "segments": None}, kind="follow_up")
     assert not run_worker(store, chat_agent.run_turn, once=True)
-    assert run_worker(store, tools=docker_tool.TOOLS, once=True)
+    assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
     with store.connection() as db:
         job = db.execute("SELECT state,progress,turn,key FROM jobs").fetchone()
         step = db.execute("SELECT state FROM steps WHERE turn=? AND key=?", (job["turn"], job["key"])).fetchone()
         turn = db.execute("SELECT state FROM turns WHERE id=?", (job["turn"],)).fetchone()
     assert (job["state"], step[0], turn[0]) == ("failed", "failed", "ready")
     assert json.loads(job["progress"]) == {"completed_segments": 1, "non_empty_lines": 1}
-    assert attempts == ["ok", "bad", "bad"]
+    assert attempts == ["ok", "bad"]
     assert run_worker(store, chat_agent.run_turn, once=True)
     assert run_worker(store, chat_agent.run_turn, once=True)
     assert not run_worker(store, chat_agent.run_turn, once=True)
@@ -176,7 +176,6 @@ def test_context_waiting_queue_and_steering(tmp_path, monkeypatch):
         return assistant("answer")
 
     monkeypatch.setattr(llm, "request", model)
-    monkeypatch.setattr(docker_tool, "count_segment", lambda text: sum(bool(s.strip()) for s in text.splitlines()))
     queued = store.submit(first, {"message": {"message_id": "second", "sender_id": "user", "text": "second"},
                                   "group_history": [], "segments": None}, kind="follow_up")
     assert run_worker(store, chat_agent.run_turn, once=True)
@@ -185,7 +184,7 @@ def test_context_waiting_queue_and_steering(tmp_path, monkeypatch):
     assert calls[1]["message"]["message_id"] == "direct"
     assert not run_worker(store, chat_agent.run_turn, once=True)
     assert router.accept(message("steer", reply_to_task_id=first))["action"] == "replied"
-    assert run_worker(store, tools=docker_tool.TOOLS, once=True)
+    assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
     while run_worker(store, chat_agent.run_turn, once=True):
         pass
     assert [x["message_id"] for x in calls[2]["steering"]] == ["steer"], calls
@@ -210,12 +209,12 @@ def interrupt_tool(path, crash_after):
         calls += 1
         return 1
 
-    docker_tool.count_segment = count
-    run_worker(Store(path), tools=docker_tool.TOOLS, once=True, lease_seconds=0.4)
+    sandbox_tool.count_segment = count
+    run_worker(Store(path), tools=sandbox_tool.TOOLS, once=True, lease_seconds=0.4)
 
 
 @pytest.mark.parametrize("crash_after", [0, 1])
-def test_sandbox_job_recovers_after_process_dies(tmp_path, monkeypatch, crash_after):
+def test_text_job_recovers_after_process_dies(tmp_path, monkeypatch, crash_after):
     store = Store(tmp_path / "db")
     router = Router(store)
     task = routed_task(router, message("trigger", mentions_agent=True))
@@ -243,9 +242,9 @@ def test_sandbox_job_recovers_after_process_dies(tmp_path, monkeypatch, crash_af
         called.append(segment)
         return 1
 
-    monkeypatch.setattr(docker_tool, "count_segment", count)
+    monkeypatch.setattr(sandbox_tool, "count_segment", count)
     time.sleep(max(0, old["until"] - time.time()) + 0.03)
-    assert run_worker(Store(store.path), tools=docker_tool.TOOLS, once=True)
+    assert run_worker(Store(store.path), tools=sandbox_tool.TOOLS, once=True)
     assert called == ["a", "b"][crash_after:]
     with pytest.raises(LostLease):
         Job(Lease(store, "jobs", old, 0.4)).checkpoint({"completed_segments": 99})
@@ -259,27 +258,15 @@ def test_sandbox_job_recovers_after_process_dies(tmp_path, monkeypatch, crash_af
     assert [e["data"]["task_id"] for e in events if e["kind"] == "task.succeeded"] == [task]
 
 
-def test_docker_limits_and_known_timeout(monkeypatch):
-    calls = []
-
-    def docker(command, **kwargs):
-        calls.append((command, kwargs))
-        if len(calls) == 1:
-            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-        return SimpleNamespace(stdout=b'{"non_empty_lines":1}')
-
-    monkeypatch.setattr(docker_tool.subprocess, "run", docker)
-    segment = "one\n"
+def test_local_segment_count_without_e2b_credentials(monkeypatch):
+    """Unicode 分行和检查点在没有沙箱凭证时也能运行。"""
+    monkeypatch.delenv("E2B_API_KEY", raising=False)
     saved = []
     job = SimpleNamespace(progress=None, checkpoint=saved.append)
-    assert docker_tool.analyze_text(job, {"segments": [segment]}) == saved[0]
-    first, cleanup, retry = [c for c, _ in calls]
-    assert cleanup == ["docker", "rm", "--force", first[first.index("--name") + 1]]
-    assert first[first.index("--name") + 1] != retry[retry.index("--name") + 1]
-    for flag in ("--rm", "--network=none", "--user=65534:65534", "--memory=128m",
-                 "--pids-limit=16", "--cpus=0.5", "--read-only"):
-        assert flag in retry
-    assert json.loads(calls[-1][1]["input"]) == {"text": segment} and segment not in retry
+    segments = ["\u3000\t", "甲\r\n\r\n乙\u2028丙"]
+    assert sandbox_tool.analyze_text(job, {"segments": segments}) == saved[-1]
+    assert saved == [{"completed_segments": 1, "non_empty_lines": 0},
+                     {"completed_segments": 2, "non_empty_lines": 3}]
 
 
 def test_model_calls_retry_invalid_json_once(monkeypatch):

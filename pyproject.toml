@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "SQLite-backed durable agent sessions and local worker processes"
 requires-python = ">=3.11"
 dependencies = [
+    "e2b>=2.61,<3",
     "fastapi>=0.115,<1",
     "filelock>=3.16,<4",
     "jsonschema>=4,<5",
@@ -38,4 +39,4 @@ include = ["superagent_runtime*", "pi_agent*", "pi_ai*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-superagent_runtime = ["sandbox/Dockerfile", "sandbox/*.py", "skills/*/SKILL.md"]
+superagent_runtime = ["skills/*/SKILL.md"]

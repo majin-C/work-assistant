@@ -10,6 +10,31 @@ from superagent_runtime.router import Router
 from superagent_runtime.runtime import Job, Lease, finish_job
 
 
+def test_redelivery_matches_utc_instant_and_invalid_time_creates_no_turn(tmp_path):
+    """先拒绝无时区时间，再重投同一时刻和冲突时刻，检查实际 SQLite 队列只入队一次。"""
+    store = Store(tmp_path / "db")
+    body = {"message_id": "time", "chat_type": "direct", "chat_id": "room", "sender_id": "u", "text": "记录"}
+
+    async def deliver():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(store)), base_url="http://test") as client:
+            # 包含缺少时区以及换算后超出 datetime 上下界的时间。HTTP 应统一返回输入错误。
+            for invalid in ("2026-12-06T08:30:00", "0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"):
+                response = await client.post("/messages", json=body | {"at": invalid})
+                assert response.status_code == 422
+            with store.connection() as db:
+                assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == 0
+            first = await client.post("/messages", json=body | {"at": "2026-12-06T08:30:00+08:00"})
+            repeated = await client.post("/messages", json=body | {"at": "2026-12-06T00:30:00Z"})
+            assert first.status_code == repeated.status_code == 202 and first.json() == repeated.json()
+            conflict = await client.post("/messages", json=body | {"at": "2026-12-06T00:30:01Z"})
+            assert conflict.status_code == 409
+
+    asyncio.run(deliver())
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM turns").fetchone()[0] == 1
+
+
 def test_concurrent_http_redelivery_is_scoped_to_one_conversation(tmp_path):
     store = Store(tmp_path / "db")
     message = {"message_id": "1", "chat_type": "direct", "chat_id": "same",

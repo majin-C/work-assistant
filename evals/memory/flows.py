@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from superagent_runtime import Store, active_memory, chat_agent, dream, llm, memory, run_worker
 from superagent_runtime.agent_tools import ScopeJudgment, Toolbox
-from superagent_runtime.docker_tool import TOOLS
+from superagent_runtime.sandbox_tool import TOOLS
 from superagent_runtime.memory_retrieval import EmbeddingEndpoint
 from superagent_runtime.router import Router
 
@@ -186,7 +186,7 @@ def assert_settled(observed):
         raise RuntimeError("评测轮次未正常结算 " + str(observed["error"]))
     for job in observed["jobs"]:
         if job["state"] in ("failed", "review") or (job["result"] is not None and "timed_out" not in job["result"]):
-            raise RuntimeError("Docker 作业未正常记录 " + str(job.get("error") or job.get("result")))
+            raise RuntimeError("E2B Bash 作业未正常记录 " + str(job.get("error") or job.get("result")))
 
 
 def freeze_controlled(ctx, key, body, trace):

@@ -1,6 +1,6 @@
 # SuperAgent
 
-SuperAgent 是一个可在 Windows 单机运行的事件驱动 Agent。它通过本地 HTTP 或飞书接收消息，用 Router 分派任务，由 Worker 在各自的任务会话里执行。SQLite 保存聊天、队列和执行步骤，独立的 Docker 容器负责运行工具。进程重启后，运行库根据已保存的状态继续推进任务。
+SuperAgent 是一个在 Windows 上运行的事件驱动 Agent。它通过本地 HTTP 或飞书接收消息，用 Router 分派任务，由 Worker 在各自的任务会话里执行。SQLite 保存聊天、队列和执行步骤，Bash 命令在临时 E2B Linux 沙箱中运行。进程重启后，运行库根据已保存的状态继续推进任务。
 
 - 普通群消息入库保留为上下文。私聊和群里 @ 进入语义研判。明确引用任务优先交给原任务，错投可由 Worker 退回 Router。
 - 两个 Worker 可以并行推进不同任务。同一任务按轮次执行，支持执行中插话、等待后台工具、结果恢复和 SSE 回放。
@@ -11,7 +11,8 @@ SuperAgent 是一个可在 Windows 单机运行的事件驱动 Agent。它通过
 ```text
 python-SuperAgent/
 ├── superagent_runtime/    Python 包，接入、路由、Agent 与持久运行库
-│   ├── sandbox/           Docker 镜像和容器工具入口
+│   ├── sandbox_tool.py    E2B Bash 作业和本机文本统计
+│   ├── workspace_sync.py Session 文件交换和跨进程提交
 │   ├── skills/            内置技能说明
 │   └── examples/          运行库演示
 ├── tests/                 自动化回归和可选集成测试
@@ -25,7 +26,7 @@ python-SuperAgent/
 
 ## 启动聊天演示
 
-在 Windows PowerShell 中进入项目根目录。需要 Python 3.11+、SQLite 3.35+、Docker Linux 引擎和 DeepSeek API 密钥。Pi 所需源码已收录到项目的 `vendor/`，与主程序一起安装，复制或克隆本项目即可。先安装项目并创建本机配置。编辑 `.env`，填写 `DEEPSEEK_API_KEY`，启用飞书时再填写其两项应用凭证。
+在 Windows PowerShell 中进入项目根目录。需要 Python 3.11+、SQLite 3.35+ 和 DeepSeek API 密钥。Pi 源码随项目打包，E2B SDK 随依赖安装。创建本机配置后，在 `.env` 中填写 `DEEPSEEK_API_KEY`。运行 Bash 时填写 `E2B_API_KEY`，启用飞书时填写飞书应用凭证。 [E2B 密钥配置](https://docs.e2b.dev)
 
 ```powershell
 python -m venv .venv
@@ -41,7 +42,7 @@ if (-not (Test-Path -LiteralPath '.env')) {
 .\.venv\Scripts\superagent.exe demo --db .\chat.sqlite3
 ```
 
-首次启动构建 `superagent-tools:2` 工具镜像。关停后用同一数据库路径重启，已登记的任务会继续执行。Router API 默认监听 `127.0.0.1:8000`。
+关停后用同一数据库路径重启，运行库会根据已登记的任务状态恢复。Router API 默认监听 `127.0.0.1:8000`。
 
 在另一个 PowerShell 窗口模拟群聊。第一条只入库，第二条触发任务并统计三个非空行。
 
@@ -102,7 +103,9 @@ Router 和 Worker 的模型与工具循环由本地 Python Pi 的 `run_agent_loo
 
 HTTP 请求可以携带 `meta`，例如 `"meta": {"parentId": "msg_100"}`。Router 和 Worker 收到的 `replies_to` 含原消息摘要和 `trigger/<id>/parent` 读取地址。原文超过最近 10 条历史时仍能按 ID 读取。同样支持 `/root` 和 `/thread`，读取范围限定为当前聊天和消息来源。平台消息尚未收录时返回 unavailable。飞书接入保存原生引用 ID，并在答复发送成功后保存机器人消息，供后续引用。
 
-文件工具使用数据库旁的 `workspaces/<session_id>`。`bash` 在独立 Linux Docker 容器中执行，只挂载该 Session 的目录到 `/workspace`，以非 root 身份运行，禁网、根文件系统只读，限制 0.5 CPU、128 MiB 内存及 32 个进程。命令最长 300 秒；前台最多等待 5 秒，未完成则返回后台 Job ID。后台完成通知持久化进入原 Session。Shell 执行结果未知时进入 `review`，需要核实后显式确认。
+文件工具使用数据库旁的 `workspaces/<session_id>`。需要 Bash 处理的 Windows 文件放进对应 Session 目录，作业认领时会上传该目录的快照，在临时 E2B 沙箱中映射为 `/workspace`。命令以非 root 身份运行，关闭互联网出站和公网入站，CPU、内存和磁盘采用 E2B `base` 模板配置。命令最长 300 秒，前台最多等待 5 秒，之后可用 Job ID 查询。后台完成通知进入原 Session。 [工具说明](docs/tool-contracts.md) · [E2B 基础模板](https://docs.e2b.dev/template/quickstart)
+
+同一 Session 的 Bash 作业按入队顺序运行。写回时持跨进程文件锁逐字节核对原文，保留本机的新版本。写回冲突或执行结果未知会进入 `review`，并暂停该 Session 后续 Bash，直到完成核对。`read`、`read_image` 和 `analyze_text` 在本机运行。
 
 `task.succeeded` 的 `result.reply` 是模型答复，统计任务还返回 `result.analysis`。断线后用 `curl.exe -N -H "Last-Event-ID: 5" "$api/conversations/group/demo/events"` 从事件 `5` 之后重放。也可使用 `?after=5`，请求头优先。客户端可按事件 ID 去重。
 
@@ -139,7 +142,7 @@ curl.exe -N -H "Last-Event-ID: $($snapshot.event_cursor)" "$api/conversations/gr
 
 ## 本地运行库示例
 
-以下示例使用确定性回调，可在没有模型密钥和 Docker 的环境中运行。Git 示例需要命令行 Git。每次选择一个新的输出目录。
+以下示例使用确定性回调，可用空的模型和 E2B 凭证运行。Git 示例需要命令行 Git。每次选择一个新的输出目录。
 
 ```powershell
 .\.venv\Scripts\python.exe -m superagent_runtime.examples.demo recovery .\demo-recovery
@@ -151,14 +154,14 @@ curl.exe -N -H "Last-Event-ID: $($snapshot.event_cursor)" "$api/conversations/gr
 
 ### 运行集成测试
 
-默认的 pytest 测试使用临时 SQLite 数据库、真实本机 HTTP 和子进程。模型请求的重试与错误处理使用进程内 HTTP 响应验证。
+默认的 pytest 测试使用临时 SQLite 数据库、真实本机 HTTP 和子进程。模型与 E2B 连接由测试替身驱动。真实 E2B 联调从项目 `.env` 或环境变量读取 `E2B_API_KEY`。
 
 ```powershell
-# 包含真实 Docker 工具的测试会用三个输入段校验检查点和最终行数。
-$env:SUPERAGENT_TEST_DOCKER = '1'
+# 运行真实 E2B Bash 测试，包括文件回写、排队、取消与超时。
+$env:SUPERAGENT_TEST_E2B = '1'
 .\.venv\Scripts\python.exe -m pytest -q -rs
 
-# 同时打开两项开关，运行真实模型、Shell 及六角色启动器的完整验收。
+# 同时打开两项开关，以真实模型和 E2B 验收完整启动流程。
 $env:SUPERAGENT_TEST_DEEPSEEK = '1'
 .\.venv\Scripts\python.exe -m pytest -q
 ```

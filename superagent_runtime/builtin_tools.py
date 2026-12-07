@@ -10,6 +10,7 @@ from PIL import Image
 from pydantic import Field
 
 from .coordinator import Arguments
+from .workspace_sync import path_kind, session_directory, windows_path_key
 
 
 class Skill(Arguments):
@@ -55,18 +56,21 @@ class Empty(Arguments):
 class Builtins:
     def __init__(self, ctx):
         self.ctx = ctx
-        self.directory = Path(ctx.store.path).parent / "workspaces" / ctx.session_id
-        self.directory.mkdir(parents=True, exist_ok=True)
-        # 仅本程序创建的容器工作目录可写，挂载时以容器内非 root 用户工作。
-        self.directory.chmod(0o777)
+        self.directory = session_directory(ctx.store.path, ctx.session_id)
         self.completed_jobs = set()
 
     def path(self, value):
         raw = value.removeprefix("/workspace/") if value.startswith("/workspace/") else value
-        target = (self.directory / raw).resolve()
-        if not target.is_relative_to(self.directory.resolve()):
+        target = self.directory / raw
+        if not target.is_relative_to(self.directory):
             raise ValueError("文件路径必须位于当前 Session 工作区")
-        return target
+        # 逐级检查原路径，避免 resolve 抹掉符号链接或 Windows 目录联接。
+        path = self.directory
+        for part in target.relative_to(self.directory).parts:
+            windows_path_key(part)
+            path /= part
+            path_kind(path)
+        return path
 
     def job(self, job_id):
         with self.ctx.store.connection() as db:
@@ -129,11 +133,11 @@ class Builtins:
                                      (args.reason or "已取消", args.job_id)).rowcount
                 if changed:
                     self.ctx.store.notify_job(db, args.job_id)
-            # Job 失去执行权后，工具进程会停止稳定名称的容器。进程失联时容器内截止时间仍有效。
-            from .docker_tool import stop_shell
+            if changed and current["type"] == "bash":
+                from .sandbox_tool import stop_shell
 
-            if changed:
-                stop_shell(args.job_id)
+                # 先撤销本机写回权限，再按持久化身份终止远端沙箱。
+                stop_shell(self.ctx.store, args.job_id)
             return self.job(args.job_id)
         if name == "read":
             target = self.path(args.file_path)
@@ -186,8 +190,8 @@ TOOLS = {
     "skill": (Skill, "加载技能完整说明，可用技能 workspace。"),
     "read": (Read, "读取当前 Session 工作区中的 UTF-8 文件，按行分页，返回行号。"),
     "read_image": (ReadImage, "读取当前 Session 工作区的图片，返回尺寸与模型可见图片。"),
-    "bash": (Bash, "在隔离 Docker Linux 工作区执行 bash。前台最多等五秒，然后交还后台 Job ID。"),
+    "bash": (Bash, "在 E2B Linux 沙箱执行 bash，同一 Session 的命令按序提交，前台最多等待五秒。"),
     "job_list": (Empty, "列出当前 Session 的前台与后台工具作业。"),
     "job_output": (JobOutput, "读取本 Session 的 Job 输出、状态与错误，可等待至多五秒。"),
-    "job_kill": (JobKill, "取消当前 Session 的 Job，并终止对应容器。"),
+    "job_kill": (JobKill, "取消当前 Session 的 Job，并请求销毁关联的 E2B 沙箱。"),
 }

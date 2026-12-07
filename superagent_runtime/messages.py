@@ -40,7 +40,11 @@ class Message(BaseModel):
     @classmethod
     def utc_timestamp(cls, value):
         # 相同时刻使用不同的时区表示也规范成同一请求，重投比较不会发生伪冲突。
-        return value.astimezone(timezone.utc) if value is not None else None
+        try:
+            return value.astimezone(timezone.utc) if value is not None else None
+        except OverflowError as exc:
+            # 带偏移的本地时间即使在有效年份内，转 UTC 也可能越界。让 HTTP 返回字段校验错误。
+            raise ValueError("消息时间换算为 UTC 后超出支持范围") from exc
 
 
 def message_time(value):

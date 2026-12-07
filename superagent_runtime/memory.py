@@ -112,8 +112,10 @@ def memory_key(note):
 
 
 def marker(data):
-    # 转义尖括号，使任意合法 JSON 字符串都只能留在同一条 Markdown 注释中。
-    return MARKER + pack(data).replace("<", "\\u003c").replace(">", "\\u003e") + " -->"
+    # 元数据固定占一行 Markdown 注释。引文中的段落符用 JSON 转义，解码后仍保留原文。
+    escapes = str.maketrans({"<": "\\u003c", ">": "\\u003e", "\u0085": "\\u0085",
+                             "\u2028": "\\u2028", "\u2029": "\\u2029"})
+    return MARKER + pack(data).translate(escapes) + " -->"
 
 
 def read_marker(line):
@@ -207,13 +209,14 @@ def parse_published(text):
         return None, []
     # 编辑器可以保存 CRLF。发布前仍比较原始文本来检测并发修改。
     sections = text.replace("\r\n", "\n").strip().split("\n\n")
-    title, header = sections[0].splitlines()
+    # JSON 元数据与证据原文都可能含有 Unicode 段落符；Markdown 结构只按物理行解析。
+    title, header = sections[0].split("\n")
     if title != "# 长期记忆":
         raise ValueError("MEMORY.md 缺少长期记忆标题")
     entries = []
     ids, keys = set(), set()
     for section in sections[1:]:
-        heading, *lines = section.splitlines()
+        heading, *lines = section.split("\n")
         entry = Entry.model_validate(read_note(lines))
         key = memory_key(entry)
         if not heading.startswith("## ") or entry.id in ids or key in keys:

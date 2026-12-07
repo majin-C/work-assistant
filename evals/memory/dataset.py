@@ -14,15 +14,16 @@ def jsonl(path):
     records = {}
     number = 0
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-        for number, line in enumerate(lines, 1):
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            key = row["id"]
-            if not isinstance(key, str) or not key or key in records:
-                raise ValueError(f"重复或无效编号 {key!r}")
-            records[key] = row
+        # JSON 字符串允许原样包含 U+2028 等段落符。迭代文本流只识别文件的物理换行。
+        with path.open(encoding="utf-8") as lines:
+            for number, line in enumerate(lines, 1):
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                key = row["id"]
+                if not isinstance(key, str) or not key or key in records:
+                    raise ValueError(f"重复或无效编号 {key!r}")
+                records[key] = row
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"{path.name} 第 {number} 行：{exc}") from exc
     if not records:

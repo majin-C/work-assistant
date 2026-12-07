@@ -16,7 +16,8 @@ flowchart LR
     DB -->|任务轮次| Worker["Agent Worker × 2"]
     Worker -->|工具请求、结果或退回| DB
     DB -->|待执行作业| Tools["工具进程 × 2"]
-    Tools <-->|工具输入与输出| Docker["Docker 沙箱"]
+    Tools <-->|工作区快照与 Bash 结果| E2B["E2B Linux 沙箱"]
+    Tools <-->|文件读写与提交锁| Workspace["本机 Session 工作区"]
     Tools -->|进度与结算| DB
     Main <-->|研判与工具调用| Model["DeepSeek API"]
     Worker <-->|执行与工具调用| Model
@@ -32,7 +33,7 @@ flowchart LR
 | [messages.py](../superagent_runtime/messages.py)、[router.py](../superagent_runtime/router.py) | 统一消息字段、UTC 时间和引用元数据。入库去重、规则分派、排队、退回和直接回复。 |
 | [router_agent.py](../superagent_runtime/router_agent.py)、[chat_agent.py](../superagent_runtime/chat_agent.py)、[pi_harness.py](../superagent_runtime/pi_harness.py)、[llm.py](../superagent_runtime/llm.py) | 主会话决定消息归属，Worker 推进任务轮次。两者共享 Pi 的 Agent 循环与压缩，llm 只负责 DeepSeek 传输和结构化判断。 |
 | [agent_tools.py](../superagent_runtime/agent_tools.py)、[coordinator.py](../superagent_runtime/coordinator.py) | 按角色注册和校验工具，在当前聊天与任务范围内读取、分派和报告。 |
-| [builtin_tools.py](../superagent_runtime/builtin_tools.py)、[docker_tool.py](../superagent_runtime/docker_tool.py)、[sandbox/](../superagent_runtime/sandbox/) | 文本、图片、技能和作业管理。将 Bash 和文本统计交给具备资源限制的容器。 |
+| [builtin_tools.py](../superagent_runtime/builtin_tools.py)、[sandbox_tool.py](../superagent_runtime/sandbox_tool.py)、[workspace_sync.py](../superagent_runtime/workspace_sync.py) | 文件和作业工具授权、E2B Bash 执行、Session 快照与文件提交。在本机执行固定文本统计。 |
 | [store.py](../superagent_runtime/store.py)、[runtime.py](../superagent_runtime/runtime.py) | SQLite 事务、轮次与作业认领、持久步骤、插话、租约接管和事件写入。 |
 | [cli.py](../superagent_runtime/cli.py)、[supervisor.py](../superagent_runtime/supervisor.py) | 启动各角色和管理子进程生命周期。 |
 
@@ -81,6 +82,6 @@ flowchart LR
 | 工具进程在运行中失联 | 可回放的文本统计按最后保存的分段进度重跑。Bash 结果未知时进入 `review`，核对后用 `Store.resolve()` 保存确认结果。 |
 | HTTP 订阅断开或飞书发送失败 | SSE 通过 `Last-Event-ID` 续读。飞书投递记录保留稳定请求 ID 和重试时间。 |
 
-Bash 容器只挂载当前 Session 的工作区，以非 root 用户执行，根文件系统只读，网络关闭。容器设置 CPU、内存、进程数和截止时间。纯文本统计容器通过标准输入接收内容。 [Docker 工具实现](../superagent_runtime/docker_tool.py)
+Bash 作业认领后，为当前 Session 的工作区生成快照并在临时 E2B 沙箱中以非 root 用户执行。命令结束后下载文件，持跨进程锁比较原文，再由当前租约提交变更。同一 Session 等前一作业结算，其他 Session 可以并行。未知结果保留原执行身份和已暂存的产物供核对。 [E2B 工具实现](../superagent_runtime/sandbox_tool.py)
 
-当前运行边界是单机 SQLite、Windows 上的进程监督与 Docker Linux 工具容器。API 默认绑定本机的 `127.0.0.1`，已实现的聊天适配器为飞书文本消息。 [启动说明](../README.md) · [测试与验收](verification.md)
+SQLite、Session 工作区和进程监督运行在 Windows 本机，Bash 作业使用远端 E2B。API 默认绑定本机的 `127.0.0.1`，聊天适配器支持飞书文本消息。 [启动说明](../README.md) · [测试与验收](verification.md)

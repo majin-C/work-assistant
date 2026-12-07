@@ -1,4 +1,4 @@
-"""用真实任务队列和文件检查跨任务记忆，只替换模型与 Docker 响应。"""
+"""用真实任务队列和文件检查跨任务记忆，外部服务由测试替身驱动。"""
 
 import json
 import time
@@ -18,6 +18,16 @@ from superagent_runtime.runtime import Lease, Turn, finish_turn
 
 class PowerLoss(BaseException):
     """绕开普通轮次失败处理，模拟落盘后、SQLite 检查点提交前进程退出。"""
+
+
+@pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"])
+def test_published_memory_preserves_multiline_unicode_evidence(separator):
+    """证据引用原文可能带 Unicode 分隔符。再次载入时须保留完整正文和来源。"""
+    original = memory.Entry(id="a", version=2, observed=5, kind="team_convention",
+                            entity="项目", attribute="约定", claim="保存结果", conditions="验收时",
+                            evidence=[{"quote": "原文" + separator + "第二段"}])
+    document = memory.published_text([original], "publication")
+    assert memory.parse_published(document.replace("\n", "\r\n")) == ("publication", [original])
 
 
 @pytest.fixture

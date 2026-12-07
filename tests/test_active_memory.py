@@ -20,6 +20,31 @@ def entry(key, *, attribute="入口", entity="星桥", claim="make smoke", revis
                         observed=0, evidence=[])
 
 
+@pytest.mark.parametrize("url", ["http://[::1", "http://localhost:bad/v1", "file:///local/index"])
+def test_invalid_embedding_endpoint_yields_unavailable_recall(tmp_path, url):
+    """配置错误应在建立网络连接前产生可核查的召回状态。"""
+    endpoint = EmbeddingEndpoint(url, "fixture", .9)
+    text, trace = active_memory.recall(tmp_path, [entry("a")], "上次的入口", "上次的入口", endpoint=endpoint)
+    assert text == "" and trace["fast"] == "unavailable"
+    assert trace["reason"] == "embedding_endpoint_invalid" and not trace["deep_started"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"threshold": True}, {"controlled_embedding": 0}, {"controlled_embedding": None},
+    {"threshold": "0.90"}, {"threshold": 0}, {"threshold": 1.01},
+])
+def test_invalid_calibration_cannot_enable_strong_vector_hits(tmp_path, monkeypatch, bad):
+    """生产校准来自 JSON 报告；须含真实测得的数值阈值和布尔模式标记。"""
+    report = tmp_path / "calibration.json"
+    report.write_text(json.dumps({"model": "m", "revision": "r", "controlled_embedding": False,
+                                  "threshold": .9, **bad}), encoding="utf-8")
+    for key, value in {"BASE_URL": "http://localhost/v1", "MODEL": "m", "MODEL_REVISION": "r",
+                       "CALIBRATION": str(report)}.items():
+        monkeypatch.setenv("MEMORY_EMBEDDING_" + key, value)
+    with pytest.raises(EmbeddingUnavailable):
+        EmbeddingEndpoint.from_environment()
+
+
 def tool(name, args):
     return {"role": "assistant", "content": "", "tool_calls": [{"id": name, "type": "function",
             "function": {"name": name, "arguments": json.dumps(args)}}]}

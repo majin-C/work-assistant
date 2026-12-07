@@ -268,6 +268,9 @@ class Store:
                             AND j.state IN ('done','failed','review')""", (job_id,)).fetchone()
         if job:
             prompt = json.loads(db.execute("SELECT prompt FROM turns WHERE id=?", (job["turn"],)).fetchone()[0])
+            # 插件轮次可以接收任意 JSON 输入。通知需要附加字段，标量和数组作为原值保存在 prompt。
+            if not isinstance(prompt, dict):
+                prompt = {"prompt": prompt}
             prompt["job_notification"] = {"job_id": job_id, "state": job["state"]}
             db.execute("UPDATE jobs SET notify=2 WHERE id=?", (job_id,))
             self.new_turn(db, job["sid"], prompt)
@@ -290,9 +293,18 @@ class Store:
                 ).fetchone()
             elif table == "jobs" and names:
                 placeholders = ",".join("?" for _ in names)
+                # 数据库内一个 Session 决定唯一的工作区。更早的 Bash 包括待核对作业，
+                # 因为它们的写回状态决定下一条命令应读取哪个版本。
                 row = db.execute(
-                    f"""SELECT * FROM jobs WHERE name IN ({placeholders})
-                    AND (state='ready' OR (state='running' AND until<=?)) ORDER BY rowid LIMIT 1""",
+                    f"""SELECT j.* FROM jobs j JOIN turns t ON t.id=j.turn
+                    WHERE j.name IN ({placeholders})
+                    AND (j.state='ready' OR (j.state='running' AND j.until<=?))
+                    AND (j.name<>'bash' OR NOT EXISTS(
+                        SELECT 1 FROM jobs p JOIN turns pt ON pt.id=p.turn
+                        WHERE p.rowid<j.rowid AND p.name='bash' AND pt.sid=t.sid
+                        AND p.state IN ('ready','running','review')
+                    ))
+                    ORDER BY j.rowid LIMIT 1""",
                     (*names, now),
                 ).fetchone()
             else:
@@ -304,10 +316,10 @@ class Store:
                 and row["state"] == "running"
                 and row["policy"] == "never"
             ):
-                db.execute("UPDATE jobs SET state='review' WHERE id=?", (row["id"],))
+                db.execute("UPDATE jobs SET state='review',error=? WHERE id=?",
+                           ("执行结果未知，需要人工核对", row["id"]))
                 if row["background"]:
                     # 已结束的启动轮次保持终态，后台结果未知通过新通知交给原 Session 核对。
-                    db.execute("UPDATE jobs SET error=? WHERE id=?", ("执行结果未知，需要人工核对", row["id"]))
                     self.notify_job(db, row["id"])
                 else:
                     db.execute("UPDATE turns SET state='review' WHERE id=?", (row["turn"],))
@@ -350,8 +362,8 @@ class Store:
             if not row or not step or step[0] not in ("review", "waiting"):
                 raise ValueError("该步骤没有等待核对")
             db.execute(
-                "UPDATE jobs SET state='done' WHERE turn=? AND key=? AND state='review'",
-                (turn, key),
+                "UPDATE jobs SET state='done',result=?,error=NULL WHERE turn=? AND key=? AND state='review'",
+                (pack(value), turn, key),
             )
             db.execute(
                 "UPDATE steps SET state='done',value=? WHERE turn=? AND key=?",

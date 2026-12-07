@@ -17,6 +17,47 @@ from superagent_runtime.runtime import Lease
 from superagent_runtime.store import LostLease
 
 
+@pytest.mark.parametrize("name", ["lease_seconds", "poll"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), 0, -1])
+def test_worker_rejects_invalid_clock_before_claim(tmp_path, name, value):
+    """参数错误不能消费待处理轮次，也不能留下永不过期的租约。"""
+    store = Store(tmp_path / "db")
+    turn = store.submit(store.create_session(), "work")
+    with pytest.raises(ValueError):
+        run_worker(store, lambda ctx: ctx.prompt, once=True, **{name: value})
+    with store.connection() as db:
+        assert tuple(db.execute("SELECT state,epoch FROM turns WHERE id=?", (turn,)).fetchone()) == ("ready", 0)
+
+
+@pytest.mark.parametrize("prompt", ["普通字符串", [1, "二"], None, False, 42, {"request": "existing layout"}])
+@pytest.mark.parametrize("outcome", ["done", "failed", "review"])
+def test_background_job_notifies_once_for_all_json_prompts(tmp_path, prompt, outcome):
+    """通用插件可使用任意 JSON 输入，发起轮退出后由另一个 Worker 交付一次通知。"""
+    from superagent_runtime.runtime import ReviewJob
+
+    store = Store(tmp_path / "db")
+    sid = store.create_session()
+    turn = store.submit(sid, prompt)
+    assert run_worker(store, lambda ctx: ctx.start_job("step", "example", {}), once=True)
+
+    def perform(job, args):
+        if outcome == "review":
+            raise ReviewJob("需要人工核对")
+        if outcome == "failed":
+            raise ValueError("工具无法执行")
+        return {"ok": True}
+
+    reopened = Store(store.path)
+    assert run_worker(reopened, tools={"example": perform}, once=True)
+    assert not run_worker(reopened, tools={"example": perform}, once=True)
+    with reopened.connection() as db:
+        job = db.execute("SELECT id,state,notify FROM jobs WHERE turn=?", (turn,)).fetchone()
+        assert (job["state"], job["notify"]) == (outcome, 2)
+        [notice] = db.execute("SELECT prompt FROM turns WHERE sid=? AND id>?", (sid, turn)).fetchall()
+        context = prompt if isinstance(prompt, dict) else {"prompt": prompt}
+        assert json.loads(notice[0]) == {**context, "job_notification": {"job_id": job["id"], "state": outcome}}
+
+
 def test_queue_steer_replay(tmp_path):
     store = Store(tmp_path / "db")
     sid = store.create_session()

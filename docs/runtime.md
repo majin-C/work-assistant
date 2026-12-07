@@ -44,6 +44,8 @@ $database = Join-Path (Get-Location) "agent.sqlite3"
 
 运行库中，`prompt` 和 `follow_up` 排队生成新一轮。`steer` 会在队首轮次的下一个模型边界加入。如果该轮已越过最后一个模型调用，剩余插话会作为后续轮次执行。
 
+后台作业请求通知时，结算会在原 Session 中生成一个带 `job_notification` 的轮次，该字段包含 `job_id` 和 `state`。原输入为 JSON 对象时保留其业务字段。对于数组、字符串、数字、布尔值和空值，通知用 `prompt` 字段保存完整原输入。
+
 ## 恢复约定
 
 - `ctx.effect(key, call, inputs=..., replay="never")` 执行普通工具。已提交结果会复用。重放策略决定上次执行结果未知时的处理方式。循环中每个逻辑步骤使用可复现且唯一的键，传入会影响结果的 JSON 输入；`@inbox/` 前缀由模型插话边界使用。

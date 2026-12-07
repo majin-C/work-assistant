@@ -37,6 +37,28 @@ class API:
         return self.receipts[request_id]
 
 
+@pytest.mark.parametrize("malformed", [
+    {"create_time": "9" * 32}, {"create_time": "not-a-time"},
+    {"mentions": [{"key": "@_user_1", "name": "A", "id": None}]},
+    {"mentions": ["missing mention object"]},
+])
+def test_invalid_platform_message_does_not_block_next_chat_message(tmp_path, malformed):
+    """错误入站只结算自身；重启后的正常消息仍能推进，原始记录可核查。"""
+    store = Store(tmp_path / "db")
+    gateway = FeishuGateway(store, API())
+    bad = event("bad")
+    bad["message"].update(malformed)
+    gateway.receive(bad)
+    gateway.receive(event("next", text="下一条正常消息"))
+    assert gateway.route_one()
+    resumed = FeishuGateway(Store(store.path), gateway.api)
+    assert resumed.route_one() and not resumed.route_one()
+    with store.connection() as db:
+        rows = db.execute("SELECT message_id,state,raw FROM messages ORDER BY seq").fetchall()
+        assert [(row["message_id"], row["state"]) for row in rows] == [("bad", "failed"), ("next", "done")]
+        assert json.loads(rows[0]["raw"]) == bad
+
+
 def event(message_id, *, chat="oc_group", kind="group", parent=None, mentioned=None, text="@_user_1 你好"):
     return {
         "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_human"}},

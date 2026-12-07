@@ -8,7 +8,7 @@ import os
 import pytest
 from PIL import Image
 
-from superagent_runtime import Store, chat_agent, docker_tool, llm, router_agent, run_worker
+from superagent_runtime import Store, chat_agent, sandbox_tool, llm, router_agent, run_worker
 from superagent_runtime.agent_tools import Toolbox
 from superagent_runtime.router import Router
 from superagent_runtime.runtime import Lease, Turn, finish_job, finish_turn
@@ -80,8 +80,8 @@ def test_cancel_is_scoped_fences_settlement_and_notifies_once(tmp_path, monkeypa
     first = open_task(store, router, "A", "后台工作 A")
     second = open_task(store, router, "B", "后台工作 B")
     stopped = []
-    # 此处检验主机取消与租约结算，容器本身另有真实 Docker 取消测试。
-    monkeypatch.setattr(docker_tool, "stop_shell", stopped.append)
+    # 此处检验主机取消与租约结算，真实 E2B 取消另行验证。
+    monkeypatch.setattr(sandbox_tool, "stop_shell", lambda _store, job_id: stopped.append(job_id))
     params = {"description": "输出本任务结果", "command": "printf ready", "run_in_background": True}
     job = invoke(first, "start", "bash", **params)["job_id"]
     other = invoke(second, "start", "bash", **params)["job_id"]
@@ -261,7 +261,7 @@ def test_killing_uncertain_job_keeps_it_available_for_manual_resolution(tmp_path
     assert store.claim("jobs", 30, ["bash"]) is None
     assert invoke(box, "check", "job_output", job_id=job_id)["state"] == "review"
     # 取消请求无法证明失联前命令是否已经产生副作用；人工确认必须仍然可以完成。
-    monkeypatch.setattr(docker_tool, "stop_shell", lambda _job_id: None)
+    monkeypatch.setattr(sandbox_tool, "stop_shell", lambda _store, _job_id: None)
     invoke(box, "cancel", "job_kill", job_id=job_id)
     assert invoke(box, "recheck", "job_output", job_id=job_id)["state"] == "review"
     store.resolve(lost["turn"], lost["key"], {"stdout": "已核实"})
@@ -375,18 +375,21 @@ def test_invalid_tool_request_returns_error_without_side_effect(tmp_path, name, 
         assert db.execute("SELECT task_sid FROM messages").fetchone()[0] == box.ctx.session_id
 
 
-@pytest.mark.skipif(os.getenv("SUPERAGENT_TEST_DOCKER") != "1", reason="需要正在运行的 Docker Linux 引擎")
+@pytest.mark.skipif(os.getenv("SUPERAGENT_TEST_E2B") != "1", reason="真实 E2B 测试需显式开启")
 @pytest.mark.parametrize(("command", "timed_out", "code"), [
     ("printf marker >&2; exit 7", False, 7),
     ("sleep 20", True, None),
 ], ids=["nonzero-exit", "deadline"])
 def test_real_shell_preserves_command_failure_and_deadline(tmp_path, command, timed_out, code):
-    docker_tool.prepare_image()
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    sandbox_tool.require_e2b_key()
     store = Store(tmp_path / "db")
     box = open_task(store, Router(store), "shell", "检查命令状态")
     job = invoke(box, "launch", "bash", command=command, description="测试失败输出",
                  run_in_background=True, timeoutMs=500)
-    assert run_worker(store, tools=docker_tool.TOOLS, once=True)
+    assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
     output = invoke(box, "output", "job_output", job_id=job["job_id"])
     # Job 完成表示拿到了确定的执行结果。业务命令是否成功由退出码和超时字段表达。
     assert output["state"] == "done"

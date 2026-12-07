@@ -30,7 +30,7 @@ class Toolbox:
         self.registry = {**coordinator.COMMON, **(coordinator.MAIN if role == "router" else coordinator.WORKER), **builtin_tools.TOOLS}
         self.registry["compact"] = (coordinator.Arguments, "在本批工具全部执行并记录结果后，将对话归档并生成摘要，释放上下文空间。无参数。")
         if role == "worker":
-            self.registry["analyze_text"] = (Analyze, "直接统计当前输入 segments 的非空行，无分段时统计当前消息。无须传参，原文由程序读取，在 Docker 中逐段执行。")
+            self.registry["analyze_text"] = (Analyze, "在本机逐段统计当前输入的非空行。无分段时统计当前消息。无须传参。")
             self.registry["memory_stage"] = (StageMemory, "暂存一条可共享的长期记忆候选及其真实证据，交给 Dream 复核。")
             self.registry["memory_search"] = (SearchMemory, "用关键词、自然语言或错误特征查询已发布的共享记忆，注意核对原文适用条件。")
 

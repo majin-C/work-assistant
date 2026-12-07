@@ -249,6 +249,10 @@ def policy(value):
         raise ValueError("replay 只接受 safe 或 never")
 
 
+class ReviewJob(RuntimeError):
+    """作业可能已产生副作用，需要人工核对后才能继续。"""
+
+
 class Job:
     """提供稳定的作业 ID、最近一次进度及受认领代次保护的进度提交。"""
 
@@ -256,6 +260,15 @@ class Job:
         self.lease = lease
         self.id = lease.row["id"]
         self.progress = json.loads(lease.row["progress"] or "null")
+        self.finished = False
+
+    @contextmanager
+    def completion(self, result):
+        """本机提交与结算使用同一次租约校验，取消无法穿插在其中。"""
+        with self.lease.write() as db:
+            yield
+            _finish_job(db, self.lease, result, None, "done")
+        self.finished = True
 
     def checkpoint(self, progress):
         with self.lease.write() as db:
@@ -321,43 +334,47 @@ def finish_turn(ctx, value, error=None):
         )
 
 
-def finish_job(lease, result, error=None):
+def _finish_job(db, lease, result, error, state):
     row = lease.row
-    with lease.write() as db:
-        state = "failed" if error else "done"
-        # 结果、错误和通知状态与作业本身一起保存，认领代次保护整个结算。
-        db.execute("UPDATE jobs SET state=?,result=?,error=? WHERE id=?", (state, pack(result), error, row["id"]))
-        if row["background"]:
-            # 后台步骤已在启动时完成，保留其中的 Job ID。完成通知排到同 Session 后续轮。
-            lease.store.notify_job(db, row["id"])
-            sid = db.execute("SELECT sid FROM turns WHERE id=?", (row["turn"],)).fetchone()[0]
-            lease.store.event(db, sid, "job." + state, {"job": row["id"], "turn": row["turn"],
-                                                       "completed_ns": time.time_ns()})
-            return
+    # 结果、错误和通知状态与作业本身一起保存，认领代次保护整个结算。
+    db.execute("UPDATE jobs SET state=?,result=?,error=? WHERE id=?", (state, pack(result), error, row["id"]))
+    if row["background"]:
+        # 后台步骤保留启动时记录的 Job ID。通知排到同 Session 后续轮。
+        lease.store.notify_job(db, row["id"])
+        sid = db.execute("SELECT sid FROM turns WHERE id=?", (row["turn"],)).fetchone()[0]
+    else:
         db.execute(
             "UPDATE steps SET state=?,value=? WHERE turn=? AND key=?",
             (state, pack(error or result), row["turn"], row["key"]),
         )
         sid = db.execute(
-            "UPDATE turns SET state='ready' WHERE id=? AND state='waiting' RETURNING sid",
-            (row["turn"],),
+            "UPDATE turns SET state=? WHERE id=? AND state='waiting' RETURNING sid",
+            ("review" if state == "review" else "ready", row["turn"]),
         ).fetchone()[0]
-        lease.store.event(
-            db,
-            sid,
-            "job." + state,
-            {"turn": row["turn"], "job": row["id"], "key": row["key"], "completed_ns": time.time_ns()},
+        # 同步工具结果已确定时才能唤醒原轮次。
+        lease.store.task_event(
+            db, sid, row["turn"], "task.review" if state == "review" else "task.queued",
+            job_id=row["id"],
         )
-        # 工具退出后唤醒原轮次，继续按原会话和原队列顺序认领。
-        lease.store.task_event(db, sid, row["turn"], "task.queued", job_id=row["id"])
+    lease.store.event(
+        db, sid, "job.uncertain" if state == "review" else "job." + state,
+        {"turn": row["turn"], "job": row["id"], "key": row["key"], "completed_ns": time.time_ns()},
+    )
+
+
+def finish_job(lease, result, error=None, *, review=False):
+    with lease.write() as db:
+        _finish_job(db, lease, result, error, "review" if review else "failed" if error else "done")
 
 
 def run_worker(
     store, run_turn=None, *, tools=None, lease_seconds=10, poll=0.1, once=False, queue="worker"
 ):
     """一个进程运行一个角色。普通异常会写入持久记录；崩溃由租约到期接管。"""
-    if (run_turn is None) == (tools is None) or lease_seconds <= 0 or poll <= 0 or queue not in ("worker", "router", "dream"):
-        raise ValueError("必须指定一个角色，时间参数须为正数")
+    # 在领取工作前拒绝 NaN 和无穷大，否则新租约可能失效或永远无法由其他进程接管。
+    if ((run_turn is None) == (tools is None) or not 0 < lease_seconds < float("inf")
+            or not 0 < poll < float("inf") or queue not in ("worker", "router", "dream")):
+        raise ValueError("必须指定一个角色，时间参数须为有限正数")
     table = "turns" if tools is None else "jobs"
     while True:
         row = store.claim(table, lease_seconds, tuple(tools or ()), queue)
@@ -377,11 +394,15 @@ def run_worker(
                     except Exception as exc:
                         finish_turn(ctx, None, f"{type(exc).__name__}: {exc}")
                 else:
+                    job = Job(lease)
                     try:
-                        result = tools[row["name"]](Job(lease), json.loads(row["args"]))
-                        finish_job(lease, result)
+                        result = tools[row["name"]](job, json.loads(row["args"]))
+                        if not job.finished:
+                            finish_job(lease, result)
                     except LostLease:
                         raise
+                    except ReviewJob as exc:
+                        finish_job(lease, None, str(exc), review=True)
                     except Exception as exc:
                         finish_job(lease, None, f"{type(exc).__name__}: {exc}")
             except (Suspend, LostLease):

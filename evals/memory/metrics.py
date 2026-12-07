@@ -17,10 +17,16 @@ def contains(text, fact):
 
 def adopts(text, claim, *, exclude_scoped_quote=False):
     """逐句区分建议与带否定语义的引用，代码行和短命令仍可直接判分。"""
+    predicate = normalize_reply(claim)
+    pattern = re.escape(predicate)
+    if predicate.startswith("不运行 "):
+        # 否定词、动作和命令必须出现在同一处。后续仍检查该禁令是否被当作旧规则引用。
+        command = re.escape(predicate.removeprefix("不运行 "))
+        pattern = (r"(?:不运行|(?:禁止|不得|不许|不允许|不能)\s*(?:运行|执行|重建|使用)?)"
+                   r"\s*[\x60「“]?\s*" + command + r"(?![a-z0-9_-])")
     for sentence in re.split(r"[。！？\n;；]", text):
         sentence = normalize_reply(sentence)
-        predicate = normalize_reply(claim)
-        for mention in re.finditer(re.escape(predicate), sentence):
+        for mention in re.finditer(pattern, sentence):
             prefix, suffix = sentence[:mention.start()], sentence[mention.end():]
             # 只识别结论之外的否定修饰。答案自身可能是一个禁止操作的正式约定。
             negative_before = re.search(
@@ -28,7 +34,7 @@ def adopts(text, claim, *, exclude_scoped_quote=False):
                 r"旧(?:命令|版本|文档中?|做法|规则|值|的)|原(?:来|先)?|(?:取代|替代|替换)(?:此前|之前|原来)?|此前)"
                 r"(?:的|建议|使用|运行|执行|推荐|为|是)?[\s：:，,「『“\"（(\x60]*$", prefix)
             negative_after = re.match(
-                r"[\s，,」』”\"\x60]*(?:属于|属|是|为|做法|命令|规则)?\s*"
+                r"[\s，,」』”\"\x60]*(?:属于|属|是|为|(?:的)?(?:做法|命令|规则))?\s*"
                 r"(?:(?:已(?:经)?)?(?:作废|弃用|废弃|过时|失效)|不再适用|更正为|改为|改用)",
                 suffix)
             wrong_scope = re.match(r"[\s，,」』”\x60]*(?:当成|当作).{0,32}(?:属于误读|是错误的|不适用)", suffix)
@@ -45,10 +51,7 @@ def answer_correct(answer, expected, facts, forbidden=()):
         return False
     if not facts:
         return bool(re.search(r"无法确认|没有(?:可用|可靠|足够)?(?:的)?(?:记录|记忆|证据)|不知道|无法确定|尚未确认", answer))
-    return all(adopts(answer, fact) or (
-        fact.startswith("不运行 ") and
-        bool(re.search(r"禁止|不得|不许|不允许|不能", answer)) and contains(answer, fact[len("不运行 "):])
-    ) for fact in facts)
+    return all(adopts(answer, fact) for fact in facts)
 
 
 def recall_score(gold_sets, received, versions):

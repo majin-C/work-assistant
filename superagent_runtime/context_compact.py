@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 from . import llm
+from .workspace_sync import path_kind, workspace_file_lock
 
 
 class ContextCompactor:
@@ -35,13 +36,21 @@ class ContextCompactor:
 
     def write_file(self, directory, suffix, content):
         """随机文件名防止不同轮次复用 tool_call_id 时覆盖原文，落盘完成后才返回引用。"""
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f"{uuid.uuid4().hex}.{suffix}"
-        # 显式禁用 Windows 换行改写，包含 CRLF 的工具原文也按原字节顺序保存。
-        with path.open("x", encoding="utf-8", newline="") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        # 归档也是工作区写入。快照必须观察到完整文件，提交删除目录时也要检测新归档。
+        with workspace_file_lock(self.workspace):
+            parent = self.workspace
+            for part in directory.relative_to(self.workspace).parts:
+                parent /= part
+                parent.mkdir(exist_ok=True)
+                if path_kind(parent) != "dir":
+                    raise ValueError("归档路径必须是当前工作区内的目录")
+            path = parent / f"{uuid.uuid4().hex}.{suffix}"
+            # 保留 Windows 写入时的原始换行。独占创建的路径在落盘后才对会话公开。
+            with path.open("x", encoding="utf-8", newline="") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
         return path.relative_to(self.workspace).as_posix()
 
     def write_transcript(self, messages):
@@ -75,7 +84,8 @@ class ContextCompactor:
         path = self.persisted_path(output)
         if path:
             relative = path.relative_to(self.workspace).as_posix()
-            with path.open(encoding="utf-8") as stream:
+            # 与首次按原文切片一致；通用换行转换会吞掉 CRLF 中的回车并移动预览边界。
+            with path.open(encoding="utf-8", newline="") as stream:
                 preview = stream.read(preview_chars)
         else:
             relative = self.write_file(self.outputs, "txt", output)
