@@ -122,6 +122,7 @@ def test_single_message_row_survives_normalization_and_router_decision(tmp_path)
         assert {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {
             # Pi 上下文独立存储，入站标准化仍然只更新原来的 messages 记录。
             "sessions", "messages", "turns", "inbox", "steps", "jobs", "events", "agent_contexts",
+            "workspace_sandboxes",
         }
         assert not db.execute("SELECT name FROM sqlite_master WHERE type='view'").fetchall()
     # 标准化和语义路由原地更新，内部输入 ID、接收顺序和原始事件均保留。

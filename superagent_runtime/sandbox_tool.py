@@ -1,20 +1,22 @@
-"""E2B Bash 作业和工具进程中的固定文本统计。"""
+"""工具进程管理每个 Workspace 的 E2B 执行环境，并在本机统计消息原文。"""
 
 import json
 import logging
 import math
 import os
-import shutil
+import shlex
 import threading
 from pathlib import Path
 
+from .builtin_tools import IMAGE_BYTES, TEXT_BYTES, format_image, page_text
 from .runtime import ReviewJob
+from .sandbox_guest import CANCEL_DIR, USER
 from .store import LostLease
-from .workspace_sync import path_kind, publish_workspace, session_directory, workspace_lock, write_snapshot
 
 
-REQUEST_TIMEOUT = 15
-GUEST = Path(__file__).with_name("sandbox_guest.py")
+REQUEST_TIMEOUT = 30
+PAUSE_GRACE_SECONDS = 120
+GUEST = Path(__file__).with_name("sandbox_guest.py").read_text(encoding="utf-8")
 LOGGER = logging.getLogger(__name__)
 
 
@@ -43,154 +45,157 @@ def require_e2b_key():
     return key
 
 
-def destroy(kill, *args, **options):
-    """清理接口不可用时，沙箱本身的有限寿命仍会回收实例。"""
-    try:
-        kill(*args, request_timeout=5, **options)
-    except Exception as exc:
-        LOGGER.warning("E2B 沙箱销毁请求失败（%s）", type(exc).__name__)
-
-
-def stop_shell(store, job_id):
-    """按已保存的远端身份取消，尚未创建沙箱的作业无需访问 E2B。"""
-    with store.connection() as db:
-        row = db.execute("SELECT progress FROM jobs WHERE id=? AND name='bash'", (job_id,)).fetchone()
-    progress = json.loads(row["progress"] or "{}") if row else {}
-    if sandbox_id := progress.get("sandbox_id"):
-        key = os.environ.get("E2B_API_KEY", "").strip()
-        if key:
-            from e2b import Sandbox
-
-            destroy(Sandbox.kill, sandbox_id, api_key=key)
-
-
-def watch_lease(job, sandbox, stopped):
-    """远端请求在阻塞时，独立观察取消或租约失效并停止该实例。"""
-    while not stopped.wait(0.25):
-        try:
-            with job.lease.store.connection() as db:
-                job.lease.check(db)
-        except LostLease:
-            destroy(sandbox.kill)
-            return
-
-
-def collect_result(stdout):
-    """只有可信入口产生的完整结构化结果可以驱动文件提交。"""
-    result = json.loads(stdout)
-    if not isinstance(result, dict):
-        raise ValueError("E2B 返回了无效的命令结果")
-    if isinstance(result.get("error"), str):
-        return result
-    fields = {"exit_code": int, "timed_out": bool, "stdout": str, "stderr": str}
-    if any(type(result.get(name)) is not kind for name, kind in fields.items()):
-        raise ValueError("E2B 返回了无效的命令结果")
-    return result
-
-
-def run_shell(job, args):
-    """执行一次 Bash 作业；未知结果保留原沙箱身份和本机暂存目录。"""
+def workspace_sandbox(job, active_seconds):
+    """通过 SQLite 中的 Session 绑定连接同一个沙箱，首次访问才创建。"""
     key = require_e2b_key()
     from e2b import Sandbox
 
-    store = job.lease.store
-    with store.connection() as db:
+    with job.lease.store.connection() as db:
+        job.lease.check(db)
         sid = db.execute("SELECT sid FROM turns WHERE id=?", (job.lease.row["turn"],)).fetchone()[0]
-    # 工作区由本机持久记录的 Session 决定，不接受工具携带的任意宿主目录。
-    workspace = session_directory(store.path, sid)
-    staging_root = Path(store.path).parent / "sandbox-jobs"
-    staging_root.mkdir(exist_ok=True)
-    if path_kind(staging_root) != "dir":
-        raise ValueError("sandbox-jobs 必须是本机目录")
-    stage = staging_root / job.id
-    stage.mkdir()
-    progress = {"phase": "snapshot", "artifacts": f"sandbox-jobs/{job.id}"}
-    retain = False
-    dispatched = False
-    sandbox = None
-    watcher = None
-    stopped = threading.Event()
+        binding = db.execute("SELECT sandbox_id,initialized FROM workspace_sandboxes WHERE sid=?", (sid,)).fetchone()
+
+    # 空闲时由服务端自动暂停。每次连接把期限延到长于本次操作，工作区文件仍在同一块远端磁盘上。
+    options = {"api_key": key, "request_timeout": REQUEST_TIMEOUT, "timeout": active_seconds + PAUSE_GRACE_SECONDS}
     try:
-        job.checkpoint(progress.copy())
-        with workspace_lock(workspace, job.lease):
-            write_snapshot(workspace, stage / "input.zip")
-        progress["phase"] = "create"
-        job.checkpoint(progress.copy())
-
-        seconds = math.ceil(args["timeout_ms"] / 1000)
-        try:
-            # 创建幂等键只覆盖创建请求。Shell 始终只派发一次。
+        if binding:
+            sandbox = Sandbox.connect(binding["sandbox_id"], **options)
+        else:
+            # 创建响应丢失时用相同幂等键重取。先保存身份，再执行可重试的初始化。
             sandbox = Sandbox.create(
-                template="base", api_key=key, idempotency_key=job.id,
+                template="base", idempotency_key=sid, metadata={"workspace_id": sid},
                 allow_internet_access=False, network={"allow_public_traffic": False},
-                timeout=seconds + 120, request_timeout=REQUEST_TIMEOUT,
+                lifecycle={"on_timeout": "pause"}, **options,
             )
-            progress.update(phase="upload", sandbox_id=sandbox.sandbox_id)
-            job.checkpoint(progress.copy())
-            watcher = threading.Thread(target=watch_lease, args=(job, sandbox, stopped), daemon=True)
-            watcher.start()
-            remote = {"user": "root", "request_timeout": REQUEST_TIMEOUT}
-            sandbox.files.write("/root/superagent-guest.py", GUEST.read_bytes(), **remote)
-            payload = {name: args[name] for name in ("cwd", "command", "timeout_ms")}
-            sandbox.files.write("/root/superagent-parameters.json", json.dumps(payload), **remote)
-            with (stage / "input.zip").open("rb") as source:
-                sandbox.files.write("/root/superagent-input.zip", source, **remote)
-        except LostLease:
-            raise
-        except Exception as exc:
-            raise RuntimeError(f"E2B 沙箱准备失败（{type(exc).__name__}）") from None
-
-        progress["phase"] = "starting"
-        job.checkpoint(progress.copy())
-        dispatched = True
-        process = sandbox.commands.run(
-            "python3 -I -B /root/superagent-guest.py", user="root", background=True,
-            timeout=seconds + 60, request_timeout=seconds + 75,
-        )
-        progress.update(phase="running", pid=process.pid)
-        job.checkpoint(progress.copy())
-        result = collect_result(process.wait().stdout)
-        if "error" in result:
-            # 可信入口确认拒绝初始化或输出。该协议结果无需本机核对。
-            dispatched = False
-            raise RuntimeError(result["error"])
-
-        progress["phase"] = "download"
-        job.checkpoint(progress.copy())
-        # 下载断开时人工核对可以保留已收到的字节。只有流正常关闭并刷盘后才发布完整归档名。
-        partial = stage / "output.zip.part"
-        with sandbox.files.read("/root/superagent-output.zip", format="stream", **remote) as source:
-            with partial.open("xb") as target:
-                for chunk in source:
-                    target.write(chunk)
-                target.flush()
-                os.fsync(target.fileno())
-        partial.replace(stage / "output.zip")
-        progress["phase"] = "publish"
-        job.checkpoint(progress.copy())
-        # 输出暂存完成即可释放云端资源，跨进程锁只影响本机提交。
-        destroy(sandbox.kill)
-        sandbox = None
-        publish_workspace(job, workspace, stage, result)
-        return result
+            with job.lease.write() as db:
+                db.execute("INSERT INTO workspace_sandboxes(sid,sandbox_id) VALUES(?,?)", (sid, sandbox.sandbox_id))
+        if not binding or not binding["initialized"]:
+            # 初始化中断时仍重连原 ID。已有文件留在原处，目录初始化不会重写文件内容。
+            sandbox.commands.run(
+                f"(id -u {USER} >/dev/null 2>&1 || useradd --create-home --shell /bin/bash {USER})"
+                f" && install -d -m 0750 -o {USER} -g {USER} /workspace"
+                f" && install -d -m 0700 {CANCEL_DIR.as_posix()}",
+                user="root", timeout=30, request_timeout=REQUEST_TIMEOUT,
+            )
+            with job.lease.write() as db:
+                db.execute("UPDATE workspace_sandboxes SET initialized=1 WHERE sid=?", (sid,))
+        return sandbox
     except LostLease:
-        retain = dispatched
         raise
     except Exception as exc:
-        if not dispatched:
-            raise
-        retain = True
-        # 远端异常只记录类型，避免提供方错误把鉴权头写入聊天记录。
-        detail = str(exc) if progress["phase"] == "publish" else type(exc).__name__
-        raise ReviewJob(f"E2B 作业需要核对（{progress['phase']}）：{detail}。产物：{stage}") from None
+        # 已绑定的远端文件是唯一副本。连接出错时留下原身份供重试，避免创建空白替代环境。
+        action = f"连接现有沙箱 {binding['sandbox_id']}" if binding else "创建 Workspace 沙箱"
+        raise RuntimeError(f"E2B {action}失败（{type(exc).__name__}）") from None
+
+
+def guest_command(operation, payload):
+    """命令和路径只作为 Python 参数传入受信入口，不由宿主拼进 Bash 程序。"""
+    return shlex.join(["python3", "-I", "-B", "-c", GUEST, operation, json.dumps(payload)])
+
+
+def cancellation_requested(job):
+    """读取该认领代次的取消请求。命令结算前作业仍持有同一 Workspace 的队首。"""
+    with job.lease.store.connection() as db:
+        job.lease.check(db)
+        return db.execute("SELECT error FROM jobs WHERE id=?", (job.id,)).fetchone()[0] is not None
+
+
+def request_cancel(sandbox, job_id):
+    """根用户写入单作业取消标记。发送失败时允许仍持有该命令的工具进程重试。"""
+    try:
+        sandbox.files.write((CANCEL_DIR / job_id).as_posix(), "cancel", user="root", request_timeout=5)
+        return True
+    except Exception as exc:
+        LOGGER.warning("E2B 作业取消信号未确认（%s）", type(exc).__name__)
+        return False
+
+
+def watch_cancel(job, sandbox, stopped):
+    """仅向对应作业发送取消信号，等受信入口清理进程后释放工作区队列。"""
+    while not stopped.wait(0.25):
+        try:
+            cancelled = cancellation_requested(job)
+        except LostLease:
+            cancelled = True
+        if cancelled:
+            if request_cancel(sandbox, job.id) or stopped.wait(1):
+                return
+
+
+def run_shell(job, args):
+    """Bash 的远端副作用直接留在 Workspace，结果未知时暂停该队列等待核对。"""
+    if cancellation_requested(job):
+        return None
+    seconds = math.ceil(args["timeout_ms"] / 1000)
+    sandbox = workspace_sandbox(job, seconds + 60)
+    if cancellation_requested(job):
+        return None
+    progress = {"phase": "starting", "sandbox_id": sandbox.sandbox_id}
+    job.checkpoint(progress)
+    stopped = threading.Event()
+    watcher = threading.Thread(target=watch_cancel, args=(job, sandbox, stopped), daemon=True)
+    watcher.start()
+    try:
+        command = guest_command("bash", {**args, "job_id": job.id})
+        process = sandbox.commands.run(
+            command, user="root", background=True, timeout=seconds + 45, request_timeout=seconds + 60,
+        )
+        job.checkpoint({**progress, "phase": "running", "pid": process.pid})
+        result = json.loads(process.wait().stdout)
+        fields = {"exit_code": int, "timed_out": bool, "stdout": str, "stderr": str}
+        if not isinstance(result, dict) or (
+            not isinstance(result.get("error"), str)
+            and any(type(result.get(name)) is not kind for name, kind in fields.items())
+        ):
+            raise ValueError("E2B 返回了无效的作业结果")
+    except LostLease:
+        # 派发成功但还未来得及保存 PID 时也能终止原作业，取消信号只影响此 Job ID。
+        request_cancel(sandbox, job.id)
+        raise
+    except Exception as exc:
+        raise ReviewJob(f"E2B 作业结果未知，请核对沙箱 {sandbox.sandbox_id}（{type(exc).__name__}）") from None
     finally:
         stopped.set()
-        if sandbox is not None:
-            destroy(sandbox.kill)
-        if watcher is not None:
-            watcher.join(timeout=6)
-        if not retain:
-            shutil.rmtree(stage, ignore_errors=True)
+        watcher.join()
+    if "error" in result:
+        raise RuntimeError(result["error"])
+    return result
 
 
-TOOLS = {"analyze_text": analyze_text, "bash": run_shell}
+def workspace_file(job, file_path, limit):
+    """在同一个沙箱解析并读取业务文件，文件字节仅用于构造这次工具响应。"""
+    sandbox = workspace_sandbox(job, REQUEST_TIMEOUT * 2)
+    try:
+        response = sandbox.commands.run(
+            guest_command("inspect", {"file_path": file_path, "limit": limit}),
+            user="root", timeout=10, request_timeout=REQUEST_TIMEOUT,
+        )
+        inspected = json.loads(response.stdout)
+        if "error" in inspected:
+            raise ValueError(inspected["error"])
+        return sandbox.files.read(inspected["path"], format="bytes", user=USER, request_timeout=REQUEST_TIMEOUT)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"E2B 文件读取失败（{type(exc).__name__}）") from None
+
+
+def read_text(job, args):
+    """读取真实远端文件，并在本机按统一游标格式分页。"""
+    try:
+        content = workspace_file(job, args["file_path"], TEXT_BYTES)
+        return page_text(content, **args)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
+
+
+def read_image(job, args):
+    """读取真实远端图片，缩放只在本机内存中执行。"""
+    try:
+        content = workspace_file(job, args["file_path"], IMAGE_BYTES)
+        return format_image(content, args["file_path"])
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
+
+
+TOOLS = {"analyze_text": analyze_text, "bash": run_shell, "read": read_text, "read_image": read_image}

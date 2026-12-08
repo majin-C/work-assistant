@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 
 from . import llm
-from .workspace_sync import path_kind, workspace_file_lock
+from .session_archive import archive_lock, path_kind
 
 
 class ContextCompactor:
@@ -37,8 +37,8 @@ class ContextCompactor:
     def write_file(self, directory, suffix, content):
         """随机文件名防止不同轮次复用 tool_call_id 时覆盖原文，落盘完成后才返回引用。"""
         self.workspace.mkdir(parents=True, exist_ok=True)
-        # 归档也是工作区写入。快照必须观察到完整文件，提交删除目录时也要检测新归档。
-        with workspace_file_lock(self.workspace):
+        # 归档和召回共享本机文件锁，召回只能看到已落盘的完整文件。
+        with archive_lock(self.workspace):
             parent = self.workspace
             for part in directory.relative_to(self.workspace).parts:
                 parent /= part

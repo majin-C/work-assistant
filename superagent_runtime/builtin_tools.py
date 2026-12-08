@@ -1,16 +1,70 @@
-"""DSH 七项基础工具的 Python 实现，文件与 Shell 使用独立 Session 工作区。"""
+"""基础工具的参数和回执。业务文件与 Bash 共用 Session 的远端 Workspace。"""
 
 import base64
 import io
 import json
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from PIL import Image
 from pydantic import Field
 
 from .coordinator import Arguments
-from .workspace_sync import path_kind, session_directory, windows_path_key
+from .session_archive import read_archive, session_directory
+
+
+TEXT_BYTES = 2 * 1024 * 1024
+IMAGE_BYTES = 16 * 1024 * 1024
+
+
+def workspace_path(value):
+    """先拒绝越界路径，符号链接的实际目标由 Linux 沙箱核实。"""
+    path = PurePosixPath(value)
+    if (not value or "\x00" in value or ".." in path.parts
+            or path.is_absolute() and not path.is_relative_to("/workspace")):
+        raise ValueError("路径必须位于当前 E2B 工作区")
+    return path.as_posix()
+
+
+def page_text(content, file_path, offset, column, limit):
+    """对远端文本和本机归档使用同一分页协议，保留长行的列游标。"""
+    if len(content) > TEXT_BYTES:
+        raise ValueError("文本文件上限为 2 MiB")
+    lines = content.decode("utf-8", errors="replace").splitlines()
+    index = offset - 1
+    if column and (index >= len(lines) or column > len(lines[index])):
+        raise ValueError("column 超过起始行的长度")
+    remaining, parts = 64_000, []
+    while index < min(len(lines), offset - 1 + limit):
+        prefix = f"{index + 1}: "
+        room = remaining - len(prefix) - bool(parts)
+        if room <= 0:
+            break
+        fragment = lines[index][column:column + room]
+        parts.append(prefix + fragment)
+        remaining = room - len(fragment)
+        column += len(fragment)
+        if column < len(lines[index]):
+            break
+        index, column = index + 1, 0
+    more = index < len(lines)
+    return {"file_path": file_path, "text": "\n".join(parts), "total_lines": len(lines),
+            "next_offset": index + 1 if more else None, "next_column": column if more else None}
+
+
+def format_image(content, file_path):
+    """把远端图片字节转换为可发送给模型的图像，保留原图尺寸。"""
+    if len(content) > IMAGE_BYTES:
+        raise ValueError("图片文件上限为 16 MiB")
+    with Image.open(io.BytesIO(content)) as original:
+        original.load()
+        picture = original.convert("RGB")
+        width, height = picture.size
+        picture.thumbnail((1568, 1568))
+        output = io.BytesIO()
+        picture.save(output, format="JPEG", quality=85)
+    return {"file_path": file_path, "width": width, "height": height,
+            "image": "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")}
 
 
 class Skill(Arguments):
@@ -59,19 +113,6 @@ class Builtins:
         self.directory = session_directory(ctx.store.path, ctx.session_id)
         self.completed_jobs = set()
 
-    def path(self, value):
-        raw = value.removeprefix("/workspace/") if value.startswith("/workspace/") else value
-        target = self.directory / raw
-        if not target.is_relative_to(self.directory):
-            raise ValueError("文件路径必须位于当前 Session 工作区")
-        # 逐级检查原路径，避免 resolve 抹掉符号链接或 Windows 目录联接。
-        path = self.directory
-        for part in target.relative_to(self.directory).parts:
-            windows_path_key(part)
-            path /= part
-            path_kind(path)
-        return path
-
     def job(self, job_id):
         with self.ctx.store.connection() as db:
             row = db.execute("SELECT j.* FROM jobs j JOIN turns t ON t.id=j.turn WHERE j.id=? AND t.sid=?",
@@ -83,6 +124,8 @@ class Builtins:
             value["result"] = json.loads(row["result"])
         if row["error"]:
             value["error"] = row["error"]
+            if row["state"] == "running" and row["name"] == "bash":
+                value["cancel_requested"] = True
         if row["progress"]:
             value["progress"] = json.loads(row["progress"])
         if row["state"] in ("done", "failed"):
@@ -91,11 +134,8 @@ class Builtins:
 
     def execute(self, key, name, args):
         if name == "bash":
-            directory = self.directory if args.workdir in (None, "/workspace") else self.path(args.workdir)
-            if not directory.is_dir():
-                raise ValueError("workdir 必须是工作区内已存在的目录")
             parameters = {"command": args.command, "description": args.description,
-                          "workspace": str(self.directory), "cwd": directory.relative_to(self.directory).as_posix(),
+                          "cwd": workspace_path(args.workdir if args.workdir is not None else "."),
                           "timeout_ms": args.timeoutMs}
             started = self.ctx.start_job(key, "bash", parameters, replay="never", notify=args.run_in_background)
             if args.run_in_background:
@@ -129,54 +169,20 @@ class Builtins:
             if current["state"] in ("done", "failed", "review"):
                 return current
             with self.ctx.lease.write() as db:
-                changed = db.execute("UPDATE jobs SET state='failed',epoch=epoch+1,error=? WHERE id=? AND state IN ('ready','running')",
-                                     (args.reason or "已取消", args.job_id)).rowcount
+                reason = args.reason or "已取消"
+                changed = db.execute("UPDATE jobs SET state='failed',epoch=epoch+1,error=? WHERE id=? AND state='ready' AND background=1",
+                                     (reason, args.job_id)).rowcount
                 if changed:
                     self.ctx.store.notify_job(db, args.job_id)
-            if changed and current["type"] == "bash":
-                from .sandbox_tool import stop_shell
-
-                # 先撤销本机写回权限，再按持久化身份终止远端沙箱。
-                stop_shell(self.ctx.store, args.job_id)
+                # 运行中的 Bash 继续占队首，由工具进程确认远端子进程停止后再结算。
+                db.execute("UPDATE jobs SET error=? WHERE id=? AND name='bash' AND state='running' AND error IS NULL",
+                           (reason, args.job_id))
             return self.job(args.job_id)
-        if name == "read":
-            target = self.path(args.file_path)
-            if target.stat().st_size > 2 * 1024 * 1024:
-                raise ValueError("read 的文本文件上限为 2 MiB")
-            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-            index, column = args.offset - 1, args.column
-            if column and (index >= len(lines) or column > len(lines[index])):
-                raise ValueError("column 超过起始行的长度")
-            remaining, parts = 64_000, []
-            # 游标只跨过已返回的字符。即使一条 JSONL 记录超过整页，也可从同一行的列继续。
-            while index < min(len(lines), args.offset - 1 + args.limit):
-                prefix = f"{index + 1}: "
-                room = remaining - len(prefix) - bool(parts)
-                if room <= 0:
-                    break
-                fragment = lines[index][column:column + room]
-                parts.append(prefix + fragment)
-                remaining = room - len(fragment)
-                column += len(fragment)
-                if column < len(lines[index]):
-                    break
-                index, column = index + 1, 0
-            more = index < len(lines)
-            return {"file_path": args.file_path, "text": "\n".join(parts), "total_lines": len(lines),
-                    "next_offset": index + 1 if more else None, "next_column": column if more else None}
-        if name == "read_image":
-            target = self.path(args.file_path)
-            if target.stat().st_size > 16 * 1024 * 1024:
-                raise ValueError("图片文件上限为 16 MiB")
-            with Image.open(target) as original:
-                original.load()
-                picture = original.convert("RGB")
-                width, height = picture.size
-                picture.thumbnail((1568, 1568))
-                output = io.BytesIO()
-                picture.save(output, format="JPEG", quality=85)
-            return {"file_path": args.file_path, "width": width, "height": height,
-                    "image": "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")}
+        if name in ("read", "read_image"):
+            workspace_path(args.file_path)
+            return self.ctx.run_job(key, name, args.model_dump(), replay="safe")
+        if name == "read_archive":
+            return page_text(read_archive(self.directory, args.file_path), **args.model_dump())
         if name == "skill":
             base = Path(__file__).with_name("skills").resolve()
             target = (base / args.name / "SKILL.md").resolve()
@@ -188,10 +194,11 @@ class Builtins:
 
 TOOLS = {
     "skill": (Skill, "加载技能完整说明，可用技能 workspace。"),
-    "read": (Read, "读取当前 Session 工作区中的 UTF-8 文件，按行分页，返回行号。"),
-    "read_image": (ReadImage, "读取当前 Session 工作区的图片，返回尺寸与模型可见图片。"),
+    "read": (Read, "读取当前 E2B Workspace 中的 UTF-8 文件，按行分页，返回行号。"),
+    "read_image": (ReadImage, "读取当前 E2B Workspace 中的图片，返回尺寸与模型可见图片。"),
+    "read_archive": (Read, "按系统提供的归档相对路径分页读取当前 Session 的对话或工具原文。"),
     "bash": (Bash, "在 E2B Linux 沙箱执行 bash，同一 Session 的命令按序提交，前台最多等待五秒。"),
     "job_list": (Empty, "列出当前 Session 的前台与后台工具作业。"),
     "job_output": (JobOutput, "读取本 Session 的 Job 输出、状态与错误，可等待至多五秒。"),
-    "job_kill": (JobKill, "取消当前 Session 的 Job，并请求销毁关联的 E2B 沙箱。"),
+    "job_kill": (JobKill, "取消当前 Session 的 Bash Job。运行中的 Job 停止后结算，工作区文件保留。"),
 }

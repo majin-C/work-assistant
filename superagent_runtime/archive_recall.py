@@ -6,7 +6,7 @@ from heapq import nlargest
 import regex
 from filelock import Timeout
 
-from .workspace_sync import path_kind, workspace_file_lock
+from .session_archive import archive_lock, path_kind
 
 
 MAX_HITS = 3
@@ -133,8 +133,8 @@ def search_archive(compactor, sources, visible):
     hits = []
     remaining = MAX_SCAN_BYTES
     try:
-        # 归档文件与 Bash 写回使用同一把工作区锁。忙时让主模型继续使用既有上下文。
-        with workspace_file_lock(compactor.workspace).acquire(timeout=0):
+        # 有归档正在写入时让主模型继续使用既有上下文，下一次请求可以再召回。
+        with archive_lock(compactor.workspace).acquire(timeout=0):
             for timestamp, path in archive_files(compactor):
                 try:
                     with path.open("rb") as stream:

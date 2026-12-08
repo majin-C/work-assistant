@@ -643,11 +643,11 @@ def test_dream_forks_each_worker_at_collection_and_replays_its_uncompressed_hist
         return router.accept({"message_id": name, "chat_type": "direct", "chat_id": "room", "sender_id": "author",
                               "text": text, "reply_to_task_id": sid})
 
-    directory = tmp_path / "workspaces" / sid
+    directory = tmp_path / "workspaces" / sid / ".task_outputs" / "tool-results"
     directory.mkdir(parents=True)
     (directory / "logs.txt").write_text("压缩前的工具原文-42", encoding="utf-8")
     responses = iter([tool("memory_stage", note(first["trigger_id"], "使用 yarn test")),
-                      tool("read", {"file_path": "logs.txt"}), tool("compact", {}),
+                      tool("read_archive", {"file_path": ".task_outputs/tool-results/logs.txt"}), tool("compact", {}),
                       {"role": "assistant", "content": "首轮处理完成"},
                       {"role": "assistant", "content": "收到正式更正"},
                       {"role": "assistant", "content": "收到分支后的消息"}])

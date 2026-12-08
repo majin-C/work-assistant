@@ -19,13 +19,14 @@ from superagent_runtime import Store
     os.getenv("SUPERAGENT_TEST_E2B") != "1" or os.getenv("SUPERAGENT_TEST_DEEPSEEK") != "1",
     reason="完整服务联调需要同时开启真实 E2B 和 DeepSeek 测试",
 )
-def test_demo_processes_route_execute_and_reply(tmp_path):
+def test_demo_processes_route_execute_and_reply(tmp_path, track_live_workspace):
     project = Path(__file__).resolve().parents[1]
     load_dotenv(project / ".env")
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     database = tmp_path / "process.sqlite3"
+    track_live_workspace(database)
     log_path = tmp_path / "service.log"
     # --supervised 让此临时启动器也受测试进程的 stdin 管道约束，失败时不会遗留后台服务。
     with log_path.open("w", encoding="utf-8") as log, subprocess.Popen([

@@ -2,14 +2,10 @@
 
 import json
 import os
-import threading
-import time
 
 import pytest
-from PIL import Image
 
 from superagent_runtime import Store, chat_agent, llm, router_agent, run_worker
-from superagent_runtime import sandbox_tool
 from superagent_runtime.agent_tools import Toolbox
 from superagent_runtime.router import Router
 from superagent_runtime.runtime import Lease, Turn, finish_turn
@@ -124,13 +120,9 @@ def test_worker_context_resources_and_file_tools_are_isolated(tmp_path):
     result = box.execute("forbidden", "orchestrator_read", json.dumps({"resource": f"ticket/{second}"}))
     assert "error" in result
     assert "error" in box.execute("escape", "read", json.dumps({"file_path": "../other/.env"}))
-    (box.builtins.directory / "text.txt").write_text("first\nsecond\nthird", encoding="utf-8")
-    result = box.execute("read", "read", json.dumps({"file_path": "text.txt", "offset": 2, "limit": 1}))
-    assert result["text"] == "2: second" and result["next_offset"] == 3
-    Image.new("RGB", (40, 20), "red").save(box.builtins.directory / "sample.png")
-    image = box.execute("image", "read_image", json.dumps({"file_path": "sample.png"}))
-    assert (image["width"], image["height"]) == (40, 20)
-    assert image["image"].startswith("data:image/jpeg;base64,")
+    # Windows 上的业务文件不能通过本机归档工具访问。
+    (box.builtins.directory / "text.txt").write_text("本机文件", encoding="utf-8")
+    assert "error" in box.execute("local", "read_archive", '{"file_path":"text.txt"}')
     assert "Session" in box.execute("skill", "skill", '{"name":"workspace"}')["text"]
 
 
@@ -140,11 +132,14 @@ def test_read_pages_reassemble_long_lines_and_continues_until_eof(tmp_path):
     ctx = Turn(Lease(store, "turns", store.claim("turns", 30), 30))
     box = Toolbox(ctx, "worker")
     lines = ["", "一" * 130_001, *["正常行" * 200] * 120, "END"]
-    (box.builtins.directory / "data.txt").write_text("\n".join(lines), encoding="utf-8")
+    # 文本分页由远端读取和本机归档共用，使用受信归档路径覆盖长行。
+    archives = box.builtins.directory / ".transcripts"
+    archives.mkdir()
+    (archives / "data.jsonl").write_text("\n".join(lines), encoding="utf-8")
     offset, column, recovered = 1, 0, {}
     for page in range(8):
-        result = box.execute(f"read-{page}", "read", json.dumps(
-            {"file_path": "data.txt", "offset": offset, "column": column}))
+        result = box.execute(f"read-{page}", "read_archive", json.dumps(
+            {"file_path": ".transcripts/data.jsonl", "offset": offset, "column": column}))
         assert len(result["text"]) <= 64_000
         for line in result["text"].splitlines():
             number, content = line.split(": ", 1)
@@ -300,76 +295,6 @@ def test_router_consumes_already_observed_job_notification_silently(tmp_path, mo
     with store.connection() as db:
         row = db.execute("SELECT state,output FROM turns ORDER BY id DESC LIMIT 1").fetchone()
         assert row["state"] == "done" and json.loads(row["output"]) == {"silent": True}
-
-
-@pytest.mark.skipif(os.getenv("SUPERAGENT_TEST_E2B") != "1", reason="真实 E2B 工具测试需显式开启")
-def test_seven_builtins_execute_in_real_sandbox(tmp_path):
-    from dotenv import load_dotenv
-    from e2b import Sandbox, SandboxNotFoundException
-
-    load_dotenv()
-    sandbox_tool.require_e2b_key()
-
-    def assert_destroyed(sandbox_id):
-        # 只接受服务明确报告沙箱不存在，连接错误会让验收失败。
-        with pytest.raises(SandboxNotFoundException):
-            Sandbox.get_info(sandbox_id, request_timeout=10)
-
-    store = Store(tmp_path / "db")
-    seed(Router(store), "shell", "执行工作区文件操作")
-    ctx = Turn(Lease(store, "turns", store.claim("turns", 30), 30))
-    box = Toolbox(ctx, "worker")
-    created = box.execute("shell.start", "bash", json.dumps({
-        "description": "创建测试文件", "command": "printf 'first\\nsecond\\n' > result.txt; id -u",
-        "run_in_background": True, "timeoutMs": 5000,
-    }))
-    assert created["state"] == "ready"
-    assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
-    output = box.execute("shell.output", "job_output", json.dumps({"job_id": created["job_id"]}))
-    assert output["state"] == "done" and output["result"]["exit_code"] == 0
-    assert output["result"]["stdout"].strip().isdigit()
-    assert int(output["result"]["stdout"]) > 0
-    assert_destroyed(output["progress"]["sandbox_id"])
-    text = box.execute("shell.read", "read", '{"file_path":"result.txt"}')
-    assert text["text"] == "1: first\n2: second"
-    assert len(box.execute("shell.list", "job_list", '{}')["items"]) == 1
-    assert "工作区" in box.execute("shell.skill", "skill", '{"name":"workspace"}')["text"]
-    Image.new("RGB", (20, 10), "blue").save(box.builtins.directory / "image.png")
-    assert box.execute("shell.image", "read_image", '{"file_path":"image.png"}')["image"].startswith("data:image/")
-
-    slow = box.execute("slow.start", "bash", json.dumps({"description": "取消测试", "command": "printf cancel > cancelled.txt; sleep 60",
-                                                        "run_in_background": True, "timeoutMs": 70_000}))
-    followup = box.execute("followup.start", "bash", json.dumps({
-        "description": "读取前一个作业保存的文件",
-        "command": "test -z \"$E2B_API_KEY\" && test ! -e cancelled.txt && python3 -c \"print(open('result.txt').read())\"",
-        "run_in_background": True,
-    }))
-    thread = threading.Thread(target=run_worker, args=(store,), kwargs={"tools": sandbox_tool.TOOLS, "once": True})
-    thread.start()
-    try:
-        # 持久进度需确认远程命令已派发，随后的同 Session Job 必须仍在排队。
-        deadline = time.monotonic() + 25
-        while True:
-            current = box.builtins.job(slow["job_id"])
-            if current.get("progress", {}).get("phase") == "running":
-                break
-            assert current["state"] not in {"done", "failed", "review"}, current
-            assert time.monotonic() < deadline, "未观察到运行中的 E2B 沙箱"
-            time.sleep(0.1)
-        sandbox_id = current["progress"]["sandbox_id"]
-        assert Sandbox.get_info(sandbox_id, request_timeout=10).sandbox_id == sandbox_id
-        assert not run_worker(store, tools=sandbox_tool.TOOLS, once=True)
-        cancelled = box.execute("slow.kill", "job_kill", json.dumps({"job_id": slow["job_id"], "reason": "测试取消"}))
-        assert cancelled["state"] == "failed" and cancelled["error"] == "测试取消"
-    finally:
-        thread.join(20)
-    assert not thread.is_alive()
-    assert_destroyed(sandbox_id)
-    assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
-    later = box.builtins.job(followup["job_id"])
-    assert later["state"] == "done" and later["result"]["exit_code"] == 0, later
-    assert later["result"]["stdout"].strip() == "first\nsecond"
-    assert_destroyed(later["progress"]["sandbox_id"])
 
 
 @pytest.mark.skipif(os.getenv("SUPERAGENT_TEST_DEEPSEEK") != "1", reason="真实模型纠错测试需显式开启")

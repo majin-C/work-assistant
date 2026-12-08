@@ -45,6 +45,10 @@ CREATE INDEX IF NOT EXISTS session_events ON events(sid,id);
 CREATE TABLE IF NOT EXISTS agent_contexts(
  sid TEXT PRIMARY KEY REFERENCES sessions(id), turn INTEGER NOT NULL REFERENCES turns(id),
  messages TEXT NOT NULL);
+-- Session ID 是 Workspace 身份，沙箱 ID 在不同工具进程和轮次之间共享。
+CREATE TABLE IF NOT EXISTS workspace_sandboxes(
+ sid TEXT PRIMARY KEY REFERENCES sessions(id), sandbox_id TEXT NOT NULL UNIQUE,
+ initialized INTEGER NOT NULL DEFAULT 0);
 -- 一条入站消息从 raw 接收到标准化及路由均更新自身。出站记录同时承担持久化投递。
 -- state 表示接收/发送状态，routing_state 单独记录业务分配，两个生命周期各自清晰。
 CREATE TABLE IF NOT EXISTS messages(
@@ -293,15 +297,15 @@ class Store:
                 ).fetchone()
             elif table == "jobs" and names:
                 placeholders = ",".join("?" for _ in names)
-                # 数据库内一个 Session 决定唯一的工作区。更早的 Bash 包括待核对作业，
-                # 因为它们的写回状态决定下一条命令应读取哪个版本。
+                # 同一 Workspace 的远端操作按入队顺序执行。结果未知的 Bash 仍占队首，
+                # 等人工确认命令结束后，后续读取才会观察其最终的文件状态。
                 row = db.execute(
                     f"""SELECT j.* FROM jobs j JOIN turns t ON t.id=j.turn
                     WHERE j.name IN ({placeholders})
                     AND (j.state='ready' OR (j.state='running' AND j.until<=?))
-                    AND (j.name<>'bash' OR NOT EXISTS(
+                    AND (j.name NOT IN ('bash','read','read_image') OR NOT EXISTS(
                         SELECT 1 FROM jobs p JOIN turns pt ON pt.id=p.turn
-                        WHERE p.rowid<j.rowid AND p.name='bash' AND pt.sid=t.sid
+                        WHERE p.rowid<j.rowid AND p.name IN ('bash','read','read_image') AND pt.sid=t.sid
                         AND p.state IN ('ready','running','review')
                     ))
                     ORDER BY j.rowid LIMIT 1""",

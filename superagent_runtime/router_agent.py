@@ -23,7 +23,7 @@ accept 的 title/scope 要忠实于用户要求，不扩展需求。原文分段
 规则已经交付 Worker 的消息由该 Worker 处理，只有退回后才重新研判。
 工具结果才代表提交成功。完成分配后结束本轮，不重复给用户发送 Worker 将提供的结果。
 job_notification 是先前检查作业的完成通知。读取对应 Job 结果并处理后续协调，不重新分配原触发消息。
-当前文件工具使用本 Session 的隔离工作区。7 项基础工具可用于研判所需的工作。
+业务文件工具使用本 Session 的 E2B Workspace。系统归档通过 read_archive 按相对路径读取。
 """
 
 

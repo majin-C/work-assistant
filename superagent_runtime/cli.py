@@ -36,7 +36,7 @@ def main():
     if args.role == "demo":
         from .supervisor import demo_slots, supervise
 
-        # 聊天需要模型凭证。沙箱凭证只在 Bash 作业使用，纯读取或统计可以独立运行。
+        # 访问 E2B Workspace 时才需要沙箱凭证，本机归档和消息统计可以独立运行。
         if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
             parser.error("请先设置 DEEPSEEK_API_KEY")
         supervise(demo_slots(Store(args.db).path, args.port, args.lease, feishu=args.feishu))

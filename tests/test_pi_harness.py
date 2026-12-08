@@ -402,7 +402,7 @@ def test_manual_compact_waits_for_full_batch_and_keeps_steering(tmp_path, monkey
     store = Store(tmp_path / "db")
     sid = store.create_session()
     turn = store.submit(sid, {"message": {"text": "读取文件后整理上下文"}})
-    workspace = tmp_path / "workspaces" / sid
+    workspace = tmp_path / "workspaces" / sid / ".task_outputs" / "tool-results"
     workspace.mkdir(parents=True)
     target = workspace / "source.txt"
     target.write_text("文件原始内容", encoding="utf-8")
@@ -422,7 +422,8 @@ def test_manual_compact_waits_for_full_batch_and_keeps_steering(tmp_path, monkey
             store.submit(sid, {"message": {"text": "最终使用中文"}}, kind="steer")
             return {"role": "assistant", "content": "", "tool_calls": [
                 {"id": "compact-call", "type": "function", "function": {"name": "compact", "arguments": "{}"}},
-                {"id": "read-call", "type": "function", "function": {"name": "read", "arguments": '{"file_path":"source.txt"}'}},
+                {"id": "read-call", "type": "function", "function": {"name": "read_archive",
+                 "arguments": '{"file_path":".task_outputs/tool-results/source.txt"}'}},
             ]}
         text = json.dumps(messages, ensure_ascii=False)
         assert "[Compacted]" in text and "最终使用中文" in text and "读取文件后整理上下文" in text

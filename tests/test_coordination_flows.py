@@ -74,14 +74,11 @@ def test_subscribed_group_context_stays_with_followers_and_stops_on_unsubscribe(
 
 
 @pytest.mark.parametrize("claimed", [False, True], ids=["queued", "running"])
-def test_cancel_is_scoped_fences_settlement_and_notifies_once(tmp_path, monkeypatch, claimed):
+def test_cancel_is_scoped_and_notifies_after_settlement(tmp_path, claimed):
     store = Store(tmp_path / "db")
     router = Router(store)
     first = open_task(store, router, "A", "后台工作 A")
     second = open_task(store, router, "B", "后台工作 B")
-    stopped = []
-    # 此处检验主机取消与租约结算，真实 E2B 取消另行验证。
-    monkeypatch.setattr(sandbox_tool, "stop_shell", lambda _store, job_id: stopped.append(job_id))
     params = {"description": "输出本任务结果", "command": "printf ready", "run_in_background": True}
     job = invoke(first, "start", "bash", **params)["job_id"]
     other = invoke(second, "start", "bash", **params)["job_id"]
@@ -92,18 +89,19 @@ def test_cancel_is_scoped_fences_settlement_and_notifies_once(tmp_path, monkeypa
     assert [item["job_id"] for item in invoke(second, "list", "job_list")["items"]] == [other]
     for name in ("job_output", "job_kill"):
         assert "error" in invoke(second, name, name, job_id=job)
-    assert stopped == []
     assert invoke(first, "cancel", "job_kill", job_id=job, reason="用户取消")["error"] == "用户取消"
-    assert invoke(first, "repeat", "job_kill", job_id=job)["state"] == "failed"
-    assert stopped == [job]
+    repeated = invoke(first, "repeat", "job_kill", job_id=job)
     if claimed:
-        with pytest.raises(LostLease):
-            finish_job(lease, {"stdout": "迟到的结果"})
+        # 运行中的 Bash 在工具进程确认退出前仍持有作业，重复取消保留原原因。
+        assert repeated["state"] == "running" and repeated["cancel_requested"]
+        finish_job(lease, {"stdout": "取消时的结果"})
+    else:
+        assert repeated["state"] == "failed"
     # 另一任务真正结算成功，取消事件应只给 A 登记一次通知，且保留原取消原因。
     assert run_worker(store, tools={"bash": lambda job_ctx, args: {"stdout": job_ctx.id}}, once=True)
     assert invoke(second, "result", "job_output", job_id=other)["result"] == {"stdout": other}
     final = invoke(first, "result", "job_output", job_id=job)
-    assert final["state"] == "failed" and final["error"] == "用户取消" and "result" not in final
+    assert final["state"] == "failed" and final["error"] == "用户取消" and final.get("result") is None
     with store.connection() as db:
         assert db.execute("SELECT count(*) FROM turns WHERE sid=? AND json_extract(prompt,'$.job_notification.job_id')=?",
                           (first.ctx.session_id, job)).fetchone()[0] == 1
@@ -188,8 +186,11 @@ def test_image_and_text_in_one_native_call_batch_reach_model_in_protocol_order(t
     store = Store(tmp_path / "db")
     router = Router(store)
     box = open_task(store, router, "media", "一起读取图片和说明")
-    Image.new("RGB", (12, 6), "blue").save(box.builtins.directory / "sample.png")
-    (box.builtins.directory / "note.txt").write_text("图注", encoding="utf-8")
+    image_data = io.BytesIO()
+    Image.new("RGB", (12, 6), "blue").save(image_data, format="PNG")
+    files = {"sample.png": image_data.getvalue(), "note.txt": "图注".encode()}
+    # 仅替换云端文件字节来源，Toolbox、作业挂起和原生工具消息都按生产方式执行。
+    monkeypatch.setattr(sandbox_tool, "workspace_file", lambda job, file_path, limit: files[file_path])
     received = []
 
     def model(messages, **options):
@@ -204,7 +205,16 @@ def test_image_and_text_in_one_native_call_batch_reach_model_in_protocol_order(t
         return {"role": "assistant", "content": "图片与图注均已收到"}
 
     monkeypatch.setattr(llm, "request", model)
-    assert chat_agent.run_turn(box.ctx)["reply"] == "图片与图注均已收到"
+    from superagent_runtime.store import Suspend
+
+    with pytest.raises(Suspend):
+        chat_agent.run_turn(box.ctx)
+    for _ in range(2):
+        assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
+        assert run_worker(store, chat_agent.run_turn, once=True)
+    with store.connection() as db:
+        done = db.execute("SELECT state,output FROM turns WHERE id=?", (box.ctx.id,)).fetchone()
+    assert done["state"] == "done" and json.loads(done["output"])["reply"] == "图片与图注均已收到"
     # 同批所有 tool 回复都必须紧随 assistant，之后才允许插入携带像素的 user 消息。
     assert [msg["role"] for msg in received] == ["tool", "tool", "user"]
     assert [msg["tool_call_id"] for msg in received[:2]] == ["picture", "caption"]
@@ -250,7 +260,7 @@ def test_worker_can_use_thread_id_from_model_input_to_receive_future_group_notes
     assert [json.loads(item)["text"] for item in contexts[-1]["notes"]] == ["会议改到周四下午"]
 
 
-def test_killing_uncertain_job_keeps_it_available_for_manual_resolution(tmp_path, monkeypatch):
+def test_killing_uncertain_job_keeps_it_available_for_manual_resolution(tmp_path):
     store = Store(tmp_path / "db")
     box = open_task(store, Router(store), "shell", "后台处理")
     start = invoke(box, "start", "bash", description="执行一次", command="printf ok", run_in_background=True)
@@ -261,7 +271,6 @@ def test_killing_uncertain_job_keeps_it_available_for_manual_resolution(tmp_path
     assert store.claim("jobs", 30, ["bash"]) is None
     assert invoke(box, "check", "job_output", job_id=job_id)["state"] == "review"
     # 取消请求无法证明失联前命令是否已经产生副作用；人工确认必须仍然可以完成。
-    monkeypatch.setattr(sandbox_tool, "stop_shell", lambda _store, _job_id: None)
     invoke(box, "cancel", "job_kill", job_id=job_id)
     assert invoke(box, "recheck", "job_output", job_id=job_id)["state"] == "review"
     store.resolve(lost["turn"], lost["key"], {"stdout": "已核实"})
@@ -357,17 +366,15 @@ def test_router_notes_status_and_retry_reach_the_correct_worker(tmp_path, monkey
     ("bash", {"description": "参数越界", "command": "true", "timeoutMs": 300_001}),
     ("bash", {"description": "目录无效", "command": "true", "workdir": "../"}),
     ("read", {"file_path": "a.txt", "offset": 0}),
-    ("read_image", {"file_path": "bad.png"}),
+    ("read_image", {"file_path": "/outside/bad.png"}),
     ("job_output", {"job_id": "unknown", "wait": True, "timeout_ms": 5001}),
     ("skill", {"name": "nonexistent"}),
     ("orchestrator_route", {"decisions": []}),
-], ids=["timeout-zero", "timeout-too-long", "outside-workdir", "bad-offset", "corrupt-image",
+], ids=["timeout-zero", "timeout-too-long", "outside-workdir", "bad-offset", "outside-image",
         "wait-too-long", "unknown-skill", "router-tool-from-worker"])
 def test_invalid_tool_request_returns_error_without_side_effect(tmp_path, name, args):
     store = Store(tmp_path / "db")
     box = open_task(store, Router(store), "bounds", "校验输入")
-    if name == "read_image":
-        (box.builtins.directory / "bad.png").write_bytes(b"not an image")
     # 使用模型可见的工具入口，输入错误必须返回可读错误，并且不能登记作业或修改任务归属。
     assert invoke(box, "invalid", name, **args)["error"]
     with store.connection() as db:
@@ -380,12 +387,13 @@ def test_invalid_tool_request_returns_error_without_side_effect(tmp_path, name, 
     ("printf marker >&2; exit 7", False, 7),
     ("sleep 20", True, None),
 ], ids=["nonzero-exit", "deadline"])
-def test_real_shell_preserves_command_failure_and_deadline(tmp_path, command, timed_out, code):
+def test_real_shell_preserves_command_failure_and_deadline(tmp_path, track_live_workspace, command, timed_out, code):
     from dotenv import load_dotenv
 
     load_dotenv()
     sandbox_tool.require_e2b_key()
     store = Store(tmp_path / "db")
+    track_live_workspace(store.path)
     box = open_task(store, Router(store), "shell", "检查命令状态")
     job = invoke(box, "launch", "bash", command=command, description="测试失败输出",
                  run_in_background=True, timeoutMs=500)

@@ -33,7 +33,7 @@ flowchart LR
 | [messages.py](../superagent_runtime/messages.py)、[router.py](../superagent_runtime/router.py) | 统一消息字段、UTC 时间和引用元数据。入库去重、规则分派、排队、退回和直接回复。 |
 | [router_agent.py](../superagent_runtime/router_agent.py)、[chat_agent.py](../superagent_runtime/chat_agent.py)、[pi_harness.py](../superagent_runtime/pi_harness.py)、[llm.py](../superagent_runtime/llm.py) | 主会话决定消息归属，Worker 推进任务轮次。两者共享 Pi 的 Agent 循环与压缩，llm 只负责 DeepSeek 传输和结构化判断。 |
 | [agent_tools.py](../superagent_runtime/agent_tools.py)、[coordinator.py](../superagent_runtime/coordinator.py) | 按角色注册和校验工具，在当前聊天与任务范围内读取、分派和报告。 |
-| [builtin_tools.py](../superagent_runtime/builtin_tools.py)、[sandbox_tool.py](../superagent_runtime/sandbox_tool.py)、[workspace_sync.py](../superagent_runtime/workspace_sync.py) | 文件和作业工具授权、E2B Bash 执行、Session 快照与文件提交。在本机执行固定文本统计。 |
+| [builtin_tools.py](../superagent_runtime/builtin_tools.py)、[sandbox_tool.py](../superagent_runtime/sandbox_tool.py)、[session_archive.py](../superagent_runtime/session_archive.py) | 文件和作业工具授权、E2B Workspace 生命周期、远端文件和 Bash 执行、本机消息归档。 |
 | [store.py](../superagent_runtime/store.py)、[runtime.py](../superagent_runtime/runtime.py) | SQLite 事务、轮次与作业认领、持久步骤、插话、租约接管和事件写入。 |
 | [cli.py](../superagent_runtime/cli.py)、[supervisor.py](../superagent_runtime/supervisor.py) | 启动各角色和管理子进程生命周期。 |
 
@@ -57,6 +57,7 @@ flowchart LR
 | `inbox` | 同 Session 内的消息投递和插话，保存请求去重键、目标轮次及模型读取边界。 |
 | `steps` | 模型调用、工具调用和模型边界的输入及已提交结果。恢复时按轮次与步骤键复用。 |
 | `agent_contexts` | `sid` 对应独立 Pi 会话；`turn` 标识最新提交轮次；`messages` 保存模型消息、工具调用结果及压缩摘要。通过租约事务与 `pi.commit` 检查点同时提交。 |
+| `workspace_sandboxes` | `sid` 是 Workspace 身份，`sandbox_id` 用于跨进程重连同一个 E2B 沙箱，`initialized` 记录业务目录和受限用户是否初始化完成。 |
 | `jobs` | 工具名、参数、回放策略、状态、租约、检查点、`result/error`、后台标记 `background` 及通知状态 `notify`。 |
 | `events` | 状态变更与可重放结果。API 按聊天 Session 推送相关事件。 |
 
@@ -77,11 +78,11 @@ flowchart LR
 | 场景 | 处理方式 |
 | --- | --- |
 | Agent Worker 中断 | 租约到期后可再次认领原 Turn。从入口重新执行，已经提交的模型和工具步骤直接复用。过期执行者的迟到提交会被拒绝。 |
-| 等待型工具 `analyze_text` | 登记工具作业时把原 Turn 设为 `waiting`，释放当前 Worker。工具保存结果后让原 Turn 回到 `ready`。等待期间同 Session 后续轮次仍排在原轮次之后。 |
+| 等待型工具 `analyze_text`、`read`、`read_image` | 登记工具作业时把原 Turn 设为 `waiting`，释放当前 Worker。工具保存结果后让原 Turn 回到 `ready`。等待期间同 Session 后续轮次仍排在原轮次之后。 |
 | 后台 Bash | 登记稳定 Job ID。前台模式最多等五秒，随后可转为后台。作业结算后按需在原 Session 排入通知轮次。 |
 | 工具进程在运行中失联 | 可回放的文本统计按最后保存的分段进度重跑。Bash 结果未知时进入 `review`，核对后用 `Store.resolve()` 保存确认结果。 |
 | HTTP 订阅断开或飞书发送失败 | SSE 通过 `Last-Event-ID` 续读。飞书投递记录保留稳定请求 ID 和重试时间。 |
 
-Bash 作业认领后，为当前 Session 的工作区生成快照并在临时 E2B 沙箱中以非 root 用户执行。命令结束后下载文件，持跨进程锁比较原文，再由当前租约提交变更。同一 Session 等前一作业结算，其他 Session 可以并行。未知结果保留原执行身份和已暂存的产物供核对。 [E2B 工具实现](../superagent_runtime/sandbox_tool.py)
+工具进程按 `workspace_sandboxes` 中的 Session 与沙箱 ID 绑定连接 E2B。`bash`、`read`、`read_image` 按同一队列操作远端 `/workspace`，其他 Session 可以并行。Bash 使用非 root 用户。结果未知时保留沙箱 ID 和远端进程 ID，核对后才继续调度。 [E2B 工具实现](../superagent_runtime/sandbox_tool.py)
 
-SQLite、Session 工作区和进程监督运行在 Windows 本机，Bash 作业使用远端 E2B。API 默认绑定本机的 `127.0.0.1`，聊天适配器支持飞书文本消息。 [启动说明](../README.md) · [测试与验收](verification.md)
+SQLite、Session 对话归档和进程监督运行在 Windows 本机。业务 Workspace 位于远端 E2B。API 默认绑定本机的 `127.0.0.1`，聊天适配器支持飞书文本消息。 [启动说明](../README.md) · [测试与验收](verification.md)

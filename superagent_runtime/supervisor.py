@@ -79,8 +79,8 @@ def supervise(slots):
                     environment = os.environ.copy()
                     if not slot.name.startswith("agent-") and slot.name not in ("router-agent", "dream"):
                         environment.pop("DEEPSEEK_API_KEY", None)
-                    # 工具进程创建沙箱，Worker 和 Router 都能通过 job_kill 取消自己发起的作业。
-                    if not slot.name.startswith(("agent-", "tool-")) and slot.name != "router-agent":
+                    # Router 和 Worker 只操作队列。E2B 凭证只交给实际访问沙箱的工具进程。
+                    if not slot.name.startswith("tool-"):
                         environment.pop("E2B_API_KEY", None)
                     if slot.name != "feishu":
                         environment.pop("FEISHU_APP_ID", None)

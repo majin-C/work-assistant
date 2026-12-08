@@ -2,7 +2,7 @@
 
 本文对应 `agent_tools.py`、`coordinator.py` 和 `builtin_tools.py` 的实际实现。工具通过 OpenAI 格式 `tools[].function` 注册，参数以 JSON 传入；返回的 JSON 作为 `role=tool` 的内容进入后续模型请求。参数中未声明的字段会被拒绝。`read_image` 另附一条用户图片消息。
 
-Router 有 19 项工具。Worker 工具包括共享读取、任务协调、七项基础工具、`analyze_text`、`compact`、`memory_stage` 和 `memory_search`。
+Router 和 Worker 共用基础工具，并分别注册协调工具。Worker 还有 `analyze_text`、`memory_stage` 和 `memory_search`。两个角色都支持主动 `compact`。
 
 ## 初始模型输入与隔离
 
@@ -14,27 +14,28 @@ Worker 初始输入包含 `ticket_id`、`trigger_id`、所属聊天 `thread`、�
 
 协调读取在执行时验证聊天和任务归属。Worker 只能读取自己任务的记录；文件及 Job 工具只允许访问当前 Session。Router 的文件工作区也独立于 Worker。
 
-## 七项基础工具（两个角色都可用）
+## 基础工具
 
 | 工具 | 传入参数 | 返回给模型的内容 |
 | --- | --- | --- |
 | `skill` | `name: string`，当前可用 `workspace` | `name`、技能文件全文 `text`。未知名称返回 `error`。技能说明加载进上下文后，模型按说明继续工作。 |
 | `read` | `file_path`，首行 `offset=1`，首行字符位置 `column=0`，行数 `limit=2000`（1–2000） | 返回带行号的 `text`、`file_path` 和 `total_lines`。续读时同时传回 `next_offset` 和 `next_column`，两个游标为 null 表示读完。UTF-8 文件上限 2 MiB，每页含行号最多 64,000 字符。 |
 | `read_image` | `file_path: string` | 工具文字消息带路径和原图 `width`、`height`；单独的用户消息包含 `image_url` 图片块。文件上限 16 MiB，转换成最长边 1568 像素的 JPEG，供支持图片的模型读取。 |
+| `read_archive` | 同 `read` 的路径及分页参数 | 在本机按相同分页协议读取系统生成的对话和工具原文。路径必须是当前 Session 的 `.transcripts/*.jsonl` 或 `.task_outputs/tool-results/*.txt`。 |
 | `bash` | 必填 `description: string`、`command: string`；`timeoutMs: int=300000`，1–300000；`workdir: string=null`；`run_in_background: bool=false` | `job_id`、`type`、`state`；完成后带 `result`，其中含 `stdout`、`stderr`、`exit_code`、`timed_out`；宿主运行失败时带 `error`。后台模式立即返回；前台最多等待 5 秒，未结束则返回 Job ID，之后单独通知。命令最长 16,384 字符。 |
 | `job_list` | `{}` | `items`：当前 Session 的作业 ID、类型、状态，以及已有的结果、错误、进度。 |
 | `job_output` | `job_id: string`；`wait: bool=false`；`timeout_ms: int=5000`，0–5000 | 指定 Job 的状态、已有完整输出、错误、进度。可等待最多 5 秒。本实现读取已保存的输出，不提供 DSH 的增量输出游标。 |
-| `job_kill` | `job_id: string`，可选 `reason: string` | 返回取消后的状态及原因。已结束的作业返回原状态，等待人工确认的作业保持 `review`。取消执行中的作业时，先撤销其本机写回权限，再按保存的沙箱 ID 请求销毁。 |
+| `job_kill` | `job_id: string`，可选 `reason: string` | 已排队的后台作业可立即取消。运行中的 Bash 返回 `cancel_requested: true`，远端进程确认退出后结算。沙箱和已写入文件保留。已结束或待核对的作业保持原状态。 |
 
-工作区是数据库旁的 `workspaces/<session_id>`，模型使用相对路径或 `/workspace/...`。`bash` 认领后上传当前 Session 的普通文件与目录，在临时 E2B Linux 沙箱运行命令。支持空目录、二进制文件、重命名和删除。链接、Windows 重解析点、特殊文件及 Windows 路径重名会被拒绝。资源与系统命令来自 E2B 的 `base` 模板。作业使用非特权账户运行，关闭公网入站和互联网出站，凭证留在本机。标准输出和错误各保留最后 64,000 字符。
+业务文件位于该 Session 的 E2B 沙箱 `/workspace`，模型使用相对路径或 `/workspace/...`。首个远端作业创建沙箱，SQLite 持久化绑定。后续工具进程按原 ID 连接，包括恢复已暂停的沙箱。连接失败时保留绑定并返回错误。Bash 使用非特权账户，沙箱关闭公网入站和互联网出站，凭证留在工具进程。标准输出和错误各保留最后 64,000 字符。
 
-同一 Session 的 Bash 按顺序执行。已确认的命令退出（包括非零退出与超时）会尝试提交实际产生的工作区变更。锁文件位于 `workspaces/.<session_id>.lock`；本机提交者应持同一把 `FileLock`，在锁内核对原文字节和路径是否存在，再原子替换单个文件。应用会先校验该批次所有目标，保留只在本机发生变化的文件。发生冲突时保留本机版本以及 `sandbox-jobs/<job_id>/` 中的输入、远端输出和变更清单。 [FileLock 文件锁说明](https://py-filelock.readthedocs.io/en/latest/concepts.html)
+同一 Session 的 `bash`、`read` 和 `read_image` 依次执行。文件工具跟随 Workspace 内的符号链接，拒绝越界目标和特殊文件。Bash 每次启动独立进程，命令结束后回收该作业用户的子进程。文件和用户目录里的安装内容留在同一沙箱，单次命令的 `cd` 和 `export` 仅在该命令中生效。
 
-进程失联、结果未知、回写冲突或中途失败时，Job 进入 `review`，暂停该 Session 中排在后面的 Bash。进度会保留已经取得的沙箱 ID、远端进程 ID 和最后阶段。下载中断时，已收到的字节保存在 `output.zip.part`。完整接收并刷盘后，归档才命名为 `output.zip`。可用暂存清单核查已替换的路径，再通过运行库的 `Store.resolve(turn, key, value)` 提交人工核对结论。作业不会自动重跑。后台通知持久化为原 Session 的新轮次；已在前一轮读取并汇报的结果会过滤重复通知。
+Bash 结果未知时进入 `review`，暂停该 Workspace 后续远端作业。进度保留已取得的沙箱 ID 和远端进程 ID。核实原命令已经停止并检查远端文件后，用 `Store.resolve(turn, key, value)` 保存确认结果。读文件作业可在失联后重试。后台通知持久化为原 Session 的新轮次，已在前一轮读取并汇报的结果会过滤重复通知。
 
 ## 主动整理上下文
 
-`compact({})` 对两个角色都开放，返回 `{"requested":true}`。这一结果先保存为工具检查点，本批其他工具全部完成后归档对话并调用模型生成事实摘要。大工具结果与完整历史的读取路径位于各 Session 工作区。压缩后的当前请求独立于历史摘要，已经接受的用户插话一并保留。参数中额外字段会被拒绝。
+`compact({})` 对两个角色都开放，返回 `{"requested":true}`。这一结果先保存为工具检查点，本批其他工具全部完成后归档对话并调用模型生成事实摘要。大工具结果与完整历史保存到各 Session 的本机归档，通过 `read_archive` 读取。压缩后的当前请求独立于历史摘要，已经接受的用户插话一并保留。参数中额外字段会被拒绝。
 
 ## 共享协调读取
 

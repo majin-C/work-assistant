@@ -1,6 +1,6 @@
 # SuperAgent
 
-SuperAgent 是一个在 Windows 上运行的事件驱动 Agent。它通过本地 HTTP 或飞书接收消息，用 Router 分派任务，由 Worker 在各自的任务会话里执行。SQLite 保存聊天、队列和执行步骤，Bash 命令在临时 E2B Linux 沙箱中运行。进程重启后，运行库根据已保存的状态继续推进任务。
+SuperAgent 是一个在 Windows 上运行的事件驱动 Agent。它通过本地 HTTP 或飞书接收消息，用 Router 分派任务，由 Worker 在各自的任务会话里执行。SQLite 保存聊天、队列、执行步骤和 Workspace 的沙箱绑定。Bash 和业务文件工具共用同一个 E2B Linux 沙箱。进程重启后，运行库按已有绑定重连对应沙箱。
 
 - 普通群消息入库保留为上下文。私聊和群里 @ 进入语义研判。明确引用任务优先交给原任务，错投可由 Worker 退回 Router。
 - 两个 Worker 可以并行推进不同任务。同一任务按轮次执行，支持执行中插话、等待后台工具、结果恢复和 SSE 回放。
@@ -11,8 +11,8 @@ SuperAgent 是一个在 Windows 上运行的事件驱动 Agent。它通过本地
 ```text
 python-SuperAgent/
 ├── superagent_runtime/    Python 包，接入、路由、Agent 与持久运行库
-│   ├── sandbox_tool.py    E2B Bash 作业和本机文本统计
-│   ├── workspace_sync.py Session 文件交换和跨进程提交
+│   ├── sandbox_tool.py    E2B Workspace、Bash 和远端文件读取
+│   ├── session_archive.py 本机对话和工具原文归档
 │   ├── skills/            内置技能说明
 │   └── examples/          运行库演示
 ├── tests/                 自动化回归和可选集成测试
@@ -26,7 +26,7 @@ python-SuperAgent/
 
 ## 启动聊天演示
 
-在 Windows PowerShell 中进入项目根目录。需要 Python 3.11+、SQLite 3.35+ 和 DeepSeek API 密钥。Pi 源码随项目打包，E2B SDK 随依赖安装。创建本机配置后，在 `.env` 中填写 `DEEPSEEK_API_KEY`。运行 Bash 时填写 `E2B_API_KEY`，启用飞书时填写飞书应用凭证。 [E2B 密钥配置](https://docs.e2b.dev)
+在 Windows PowerShell 中进入项目根目录。需要 Python 3.11+、SQLite 3.35+ 和 DeepSeek API 密钥。Pi 源码随项目打包，E2B SDK 随依赖安装。创建本机配置后，在 `.env` 中填写 `DEEPSEEK_API_KEY`。使用 Workspace 工具时填写 `E2B_API_KEY`，启用飞书时填写飞书应用凭证。 [E2B 密钥配置](https://docs.e2b.dev)
 
 ```powershell
 python -m venv .venv
@@ -61,9 +61,9 @@ curl.exe -N "$api/conversations/group/demo/events"
 
 主会话通过原生工具调用提交路由决定。Router 主会话可看同聊天任务摘要；Worker 只看自己任务的历史。后续输入在业务执行前进行归属判断，执行中插话在模型边界检查。不属于当前任务的输入保持原 `trigger_id`，返回 Router，后续分派排除已退回的任务。退回轮次不作为一次成功答复交付。Router 未提交决定时，输入进入 `review`，不会自动猜测目标。
 
-群聊触发时固定最近 10 条同群消息。`segments` 可传 1 至 16 个字符串，每个最多 16,384 字符。`analyze_text` 每段容器限制为 0.5 CPU、128 MiB 内存和 16 个进程，容器内执行上限 8 秒。
+群聊触发时固定最近 10 条同群消息。`segments` 可传 1 至 16 个字符串，每个最多 16,384 字符。`analyze_text` 在本机逐段统计，并保存已完成的分段进度。
 
-数据库使用 `sessions`、`messages`、`turns`、`inbox`、`steps`、`jobs`、`events`、`agent_contexts` 八张表。会话身份、角色、任务说明、备注及群聊订阅保存在 `sessions`。工具执行结果和后台通知状态保存在 `jobs`。Pi 的模型上下文保存在 `agent_contexts`，每个 Session 独立恢复。完整字段与数据流见 [数据库结构](docs/architecture.md#持久状态)。
+会话身份、角色、任务说明、备注和群聊订阅保存在 `sessions`。工具执行结果和后台通知状态保存在 `jobs`。Pi 的模型上下文保存在 `agent_contexts`。`workspace_sandboxes` 保存 Session 对应的 E2B 沙箱 ID 与初始化状态。完整字段与数据流见 [数据库结构](docs/architecture.md#持久状态)。
 
 ### 跨任务长期记忆
 
@@ -97,15 +97,15 @@ Dream 首次收集候选时，为每个来源 Worker 固定最新已结算轮次
 
 合并保留原条目和双方证据。更正必须匹配当前条目 ID 和版本，并且来源时间更新。消息入库与作业完成使用宿主时间，即使更换 `--db` 也能比较先后。现有候选仍须在能核实其原始证据的运行库中整理。正式文件的预算为 10,000 字符，超出预算的候选继续暂存。多个运行库共用目录时，由 `filelock` 串行执行发布，改写前版本保存在 `before.md`。
 
-Router 和 Worker 的模型与工具循环由本地 Python Pi 的 `run_agent_loop` 执行。上下文按 learn-claude-code s08 的顺序整理，先转存大工具结果，再归档旧消息、缩短旧工具结果，超过 50000 字符时生成摘要。原文保存在各 Session 工作区，可用 `read` 读取。两个角色都提供手动 `compact` 工具，模型明确拒绝上下文长度时额外压缩补救一次。当前请求、摘要及归档路径都进入可重放检查点，摘要失败保留旧会话上下文。[压缩规则与恢复边界](docs/pi-harness.md)
+Router 和 Worker 的模型与工具循环由本地 Python Pi 的 `run_agent_loop` 执行。上下文按 learn-claude-code s08 的顺序整理，先转存大工具结果，再归档旧消息、缩短旧工具结果，超过 50000 字符时生成摘要。原文保存在各 Session 的本机归档，可用 `read_archive` 读取。两个角色都提供手动 `compact` 工具，模型明确拒绝上下文长度时额外压缩补救一次。当前请求、摘要及归档路径都进入可重放检查点，摘要失败保留旧会话上下文。[压缩规则与恢复边界](docs/pi-harness.md)
 
 所有聊天消息统一存入 `messages`。入站记录先保存原始事件 `raw`，标准化后在同一行补齐 `sid`、`payload`、UTC 时间 `at`、回执 `response` 和 `routing_state`。`source` 为 local 或 feishu，`payload.meta` 保留 `parentId`、`rootId`、`threadId`。出站消息也在此表排队，使用稳定内部 ID 作为发送 UUID，发送确认后补齐平台 `message_id`。消息到任务的关联直接保存在 `task_sid`。
 
 HTTP 请求可以携带 `meta`，例如 `"meta": {"parentId": "msg_100"}`。Router 和 Worker 收到的 `replies_to` 含原消息摘要和 `trigger/<id>/parent` 读取地址。原文超过最近 10 条历史时仍能按 ID 读取。同样支持 `/root` 和 `/thread`，读取范围限定为当前聊天和消息来源。平台消息尚未收录时返回 unavailable。飞书接入保存原生引用 ID，并在答复发送成功后保存机器人消息，供后续引用。
 
-文件工具使用数据库旁的 `workspaces/<session_id>`。需要 Bash 处理的 Windows 文件放进对应 Session 目录，作业认领时会上传该目录的快照，在临时 E2B 沙箱中映射为 `/workspace`。命令以非 root 身份运行，关闭互联网出站和公网入站，CPU、内存和磁盘采用 E2B `base` 模板配置。命令最长 300 秒，前台最多等待 5 秒，之后可用 Job ID 查询。后台完成通知进入原 Session。 [工具说明](docs/tool-contracts.md) · [E2B 基础模板](https://docs.e2b.dev/template/quickstart)
+每个 Session 在首次调用 `bash`、`read` 或 `read_image` 时创建一个 E2B Workspace。业务文件只保存在其 `/workspace` 中。工具进程按 SQLite 中的沙箱 ID 重连，E2B 到期自动暂停并保留文件。命令以非 root 身份运行，关闭互联网出站和公网入站，使用 E2B `base` 模板。命令最长 300 秒，前台最多等待 5 秒，之后可用 Job ID 查询。后台完成通知进入原 Session。 [工具说明](docs/tool-contracts.md) · [E2B 基础模板](https://docs.e2b.dev/template/quickstart)
 
-同一 Session 的 Bash 作业按入队顺序运行。写回时持跨进程文件锁逐字节核对原文，保留本机的新版本。写回冲突或执行结果未知会进入 `review`，并暂停该 Session 后续 Bash，直到完成核对。`read`、`read_image` 和 `analyze_text` 在本机运行。
+同一 Workspace 的远端操作按入队顺序执行。取消 Bash 只停止当前作业进程，已写入的文件保留。Bash 结果未知时进入 `review`，后续远端操作等待核对。本机 `workspaces/<session_id>` 目录供系统归档对话和工具原文，使用 `read_archive` 查看。固定文本统计 `analyze_text` 在本机运行。
 
 `task.succeeded` 的 `result.reply` 是模型答复，统计任务还返回 `result.analysis`。断线后用 `curl.exe -N -H "Last-Event-ID: 5" "$api/conversations/group/demo/events"` 从事件 `5` 之后重放。也可使用 `?after=5`，请求头优先。客户端可按事件 ID 去重。
 
@@ -157,7 +157,7 @@ curl.exe -N -H "Last-Event-ID: $($snapshot.event_cursor)" "$api/conversations/gr
 默认的 pytest 测试使用临时 SQLite 数据库、真实本机 HTTP 和子进程。模型与 E2B 连接由测试替身驱动。真实 E2B 联调从项目 `.env` 或环境变量读取 `E2B_API_KEY`。
 
 ```powershell
-# 运行真实 E2B Bash 测试，包括文件回写、排队、取消与超时。
+# 运行真实 E2B 测试，包括同一沙箱的文件读写、暂停恢复与超时。
 $env:SUPERAGENT_TEST_E2B = '1'
 .\.venv\Scripts\python.exe -m pytest -q -rs
 

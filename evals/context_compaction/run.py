@@ -21,14 +21,14 @@ from .dataset import QUESTIONS, cases
 INSTRUCTION = (
     "你负责根据当前会话的原始资料复核合成项目的事实。直接输出一个 JSON 对象，只含当前问题列出的键，"
     "值为记录中的原始标识（字符串），未确认时填 JSON null。采用最后一次已明确确认的事实、对应环境和最终工具结果。"
-    "如当前上下文缺少证据，可以使用 read 分页查看归档。"
+    "如当前上下文缺少证据，可以使用 read_archive 分页查看归档。"
 )
 
 
 class ArchiveReader:
-    """两组均只提供生产 read 工具，隔离飞书、E2B 和跨会话长期记忆的影响。"""
+    """两组都使用生产 read_archive，只读独立的本机对话归档。"""
 
-    registry = {"read": TOOLS["read"]}
+    registry = {"read_archive": TOOLS["read_archive"]}
     compact_requested = False
     handed_back = False
 
@@ -37,8 +37,8 @@ class ArchiveReader:
         self.builtins = Builtins(ctx)
 
     def schemas(self):
-        schema, description = self.registry["read"]
-        return [{"type": "function", "function": {"name": "read", "description": description,
+        schema, description = self.registry["read_archive"]
+        return [{"type": "function", "function": {"name": "read_archive", "description": description,
                 "parameters": schema.model_json_schema()}}]
 
     def filter_steers(self, index, bodies):
@@ -46,7 +46,7 @@ class ArchiveReader:
 
     def execute(self, key, name, arguments):
         data = json.loads(arguments)
-        args = self.registry["read"][0].model_validate(data)
+        args = self.registry[name][0].model_validate(data)
         self.reads.append(data)
 
         def read():

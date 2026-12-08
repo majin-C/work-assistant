@@ -260,15 +260,6 @@ class Job:
         self.lease = lease
         self.id = lease.row["id"]
         self.progress = json.loads(lease.row["progress"] or "null")
-        self.finished = False
-
-    @contextmanager
-    def completion(self, result):
-        """本机提交与结算使用同一次租约校验，取消无法穿插在其中。"""
-        with self.lease.write() as db:
-            yield
-            _finish_job(db, self.lease, result, None, "done")
-        self.finished = True
 
     def checkpoint(self, progress):
         with self.lease.write() as db:
@@ -364,6 +355,11 @@ def _finish_job(db, lease, result, error, state):
 
 def finish_job(lease, result, error=None, *, review=False):
     with lease.write() as db:
+        if lease.row["name"] == "bash" and not review:
+            # 取消请求和结算竞争时，以同一事务内的作业记录为准。已产生的远端文件保留。
+            cancellation = db.execute("SELECT error FROM jobs WHERE id=?", (lease.row["id"],)).fetchone()[0]
+            if cancellation:
+                result, error = None, cancellation
         _finish_job(db, lease, result, error, "review" if review else "failed" if error else "done")
 
 
@@ -397,8 +393,7 @@ def run_worker(
                     job = Job(lease)
                     try:
                         result = tools[row["name"]](job, json.loads(row["args"]))
-                        if not job.finished:
-                            finish_job(lease, result)
+                        finish_job(lease, result)
                     except LostLease:
                         raise
                     except ReviewJob as exc:
