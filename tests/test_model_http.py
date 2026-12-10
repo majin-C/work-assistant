@@ -67,6 +67,10 @@ def test_provider_native_tool_calls_keep_id_and_arguments(monkeypatch):
     def respond(request):
         payload = json.loads(request.content)
         assert payload["tools"] == schema and "response_format" not in payload
+        # 模型配置必须进入实际 SDK 请求；第三方地址只收到标准工具调用字段。
+        assert str(request.url) == "https://provider.example/v1/chat/completions"
+        assert payload["model"] == "vendor/custom-model" and "thinking" not in payload
+        assert request.headers["Authorization"] == "Bearer unit-test-key"
         return httpx.Response(200, json={
             "id": "native", "object": "chat.completion", "created": 1, "model": "deepseek-flash",
             "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
@@ -75,6 +79,8 @@ def test_provider_native_tool_calls_keep_id_and_arguments(monkeypatch):
         })
 
     monkeypatch.setenv("DEEPSEEK_API_KEY", "unit-test-key")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "vendor/custom-model")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://provider.example/v1")
     transport = httpx.MockTransport(respond)
     monkeypatch.setattr(llm, "OpenAI", partial(OpenAI, http_client=httpx.Client(transport=transport)))
     assert llm.request([{"role": "user", "content": "处理消息"}], tools=schema) == {

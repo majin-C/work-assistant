@@ -44,7 +44,7 @@ $database = Join-Path (Get-Location) "agent.sqlite3"
 
 运行库中，`prompt` 和 `follow_up` 排队生成新一轮。`steer` 会在队首轮次的下一个模型边界加入。如果该轮已越过最后一个模型调用，剩余插话会作为后续轮次执行。
 
-后台作业请求通知时，结算会在原 Session 中生成一个带 `job_notification` 的轮次，该字段包含 `job_id` 和 `state`。原输入为 JSON 对象时保留其业务字段。对于数组、字符串、数字、布尔值和空值，通知用 `prompt` 字段保存完整原输入。
+默认 Bash 的作业结算后唤醒原轮次，结果通过该工具步骤交还模型。显式后台作业结算时更新原 Job 与作业事件，可凭 Job ID 查询结果。
 
 ## 恢复约定
 

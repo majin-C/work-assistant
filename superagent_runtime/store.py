@@ -8,6 +8,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+WORKSPACE_JOBS = ("bash", "read", "read_image", "github_prepare", "github_verify", "github_publish")
+
+
 def pack(value):
     """规范化 JSON，重放时可比较同一个请求或步骤的输入。"""
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
@@ -19,6 +22,9 @@ CREATE TABLE IF NOT EXISTS sessions(
  id TEXT PRIMARY KEY, parent TEXT REFERENCES sessions(id), role TEXT NOT NULL DEFAULT 'worker',
  chat_type TEXT, chat_id TEXT, title TEXT, scope TEXT, state TEXT NOT NULL DEFAULT 'active',
  notes TEXT NOT NULL DEFAULT '[]', follow_reason TEXT, UNIQUE(chat_type,chat_id));
+-- 归档独立于任务运行状态。恢复复用原 Session、历史以及 Workspace 绑定。
+CREATE TABLE IF NOT EXISTS session_archives(
+ sid TEXT PRIMARY KEY REFERENCES sessions(id), archived_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS turns(
  id INTEGER PRIMARY KEY, sid TEXT NOT NULL REFERENCES sessions(id), prompt TEXT NOT NULL,
  state TEXT NOT NULL DEFAULT 'ready', epoch INTEGER NOT NULL DEFAULT 0,
@@ -34,7 +40,7 @@ CREATE TABLE IF NOT EXISTS jobs(
  id TEXT PRIMARY KEY, turn INTEGER NOT NULL REFERENCES turns(id), key TEXT NOT NULL,
  name TEXT NOT NULL, args TEXT NOT NULL, policy TEXT NOT NULL, state TEXT NOT NULL,
  epoch INTEGER NOT NULL DEFAULT 0, until REAL NOT NULL DEFAULT 0, progress TEXT,
- result TEXT, error TEXT, background INTEGER NOT NULL DEFAULT 0, notify INTEGER NOT NULL DEFAULT 0,
+ result TEXT, error TEXT, background INTEGER NOT NULL DEFAULT 0,
  UNIQUE(turn,key));
 CREATE INDEX IF NOT EXISTS job_queue ON jobs(state,until);
 CREATE TABLE IF NOT EXISTS events(
@@ -65,6 +71,13 @@ CREATE INDEX IF NOT EXISTS message_history ON messages(sid,state,seq);
 CREATE INDEX IF NOT EXISTS message_timeline ON messages(sid,at,seq);
 CREATE INDEX IF NOT EXISTS message_tasks ON messages(task_sid,routing_state);
 CREATE INDEX IF NOT EXISTS message_intake ON messages(direction,source,state,seq);
+-- 受控仓库任务从飞书原消息到实际 PR 共用同一记录，独立于普通聊天任务。
+CREATE TABLE IF NOT EXISTS github_deliveries(
+ sid TEXT PRIMARY KEY REFERENCES sessions(id), turn INTEGER NOT NULL REFERENCES turns(id),
+ origin TEXT NOT NULL UNIQUE REFERENCES messages(id), repository TEXT NOT NULL,
+ verify_command TEXT NOT NULL, repository_id INTEGER, base_branch TEXT, base_commit TEXT,
+ prepared INTEGER NOT NULL DEFAULT 0, patch BLOB, verification TEXT,
+ head_commit TEXT, pushed INTEGER NOT NULL DEFAULT 0, pull_request TEXT, review TEXT);
 """
 
 # 这两个类的作用是让 except 能区分两种退出原因
@@ -109,9 +122,27 @@ class Store:
 
     @staticmethod
     def event(db, sid, kind, body):
-        db.execute(
+        return db.execute(
             "INSERT INTO events(sid,kind,body) VALUES(?,?,?)", (sid, kind, pack(body))
-        )
+        ).lastrowid
+
+    @staticmethod
+    def run_step(db, sid, turn, key, kind, name, state, *, attempt=None, started_ns=None, at_ns=None):
+        """在执行事务中追加看板所需的边界。事件只记录标识和状态，不接收内容字段。"""
+        Store.event(db, sid, "run.step", {"turn_id": turn, "key": key, "kind": kind, "name": name,
+                    "state": state, "attempt": attempt, "started_ns": started_ns,
+                    "at_ns": time.time_ns() if at_ns is None else at_ns})
+
+    @staticmethod
+    def observe_job(db, job_id, state, *, attempt=None):
+        """从作业事务记录 Pi Worker Job 的边界，工具参数和结果留在原表。"""
+        job = db.execute("""SELECT j.turn,j.name,j.epoch,t.sid FROM jobs j
+                            JOIN turns t ON j.turn=t.id JOIN sessions s ON t.sid=s.id
+                            WHERE j.id=? AND s.role='worker' AND j.key GLOB 'pi.tool.*'""",
+                         (job_id,)).fetchone()
+        if job:
+            Store.run_step(db, job["sid"], job["turn"], job_id, "job", job["name"], state,
+                           attempt=job["epoch"] if attempt is None else attempt)
 
     @staticmethod
     def task_event(db, sid, turn, kind, **data):
@@ -128,6 +159,42 @@ class Store:
         with self.transaction() as db:
             self.new_session(db, sid, parent)
         return sid
+
+    @staticmethod
+    def archive_blocker(db, sid):
+        """归档检查包括已经结算轮次所启动的后台作业。"""
+        if db.execute("SELECT 1 FROM turns WHERE sid=? AND state NOT IN ('done','failed') LIMIT 1",
+                      (sid,)).fetchone():
+            return "会话还有待处理或待核对的轮次。"
+        if db.execute("""SELECT 1 FROM jobs j JOIN turns t ON j.turn=t.id
+                         WHERE t.sid=? AND j.state IN ('ready','running','review') LIMIT 1""",
+                      (sid,)).fetchone():
+            return "会话还有未结束或待核对的工具作业。"
+        return None
+
+    def set_session_archived(self, sid, archived):
+        """用同一个写事务串行化归档与新轮次入队，重复请求复用原归档时间。"""
+        with self.transaction() as db:
+            row = db.execute("""SELECT s.role,a.archived_at FROM sessions s
+                                LEFT JOIN session_archives a ON a.sid=s.id WHERE s.id=?""",
+                             (sid,)).fetchone()
+            if row is None:
+                raise KeyError(sid)
+            if row["role"] == "router":
+                raise ValueError("Router Session 承接聊天入口，当前支持归档 Worker 和 Dream。")
+            current = row["archived_at"]
+            if archived == (current is not None):
+                return current
+            if archived:
+                if reason := self.archive_blocker(db, sid):
+                    raise ValueError(reason)
+                now = int(time.time())
+                db.execute("INSERT INTO session_archives(sid,archived_at) VALUES(?,?)", (sid, now))
+                self.event(db, sid, "session.archived", {"archived_at": now})
+                return now
+            db.execute("DELETE FROM session_archives WHERE sid=?", (sid,))
+            self.event(db, sid, "session.restored", {})
+            return None
 
     def new_session(self, db, sid, parent, *, role="worker", title=None):
         db.execute("INSERT INTO sessions(id,parent,role,title) VALUES(?,?,?,?)", (sid, parent, role, title))
@@ -189,6 +256,9 @@ class Store:
         return turn
 
     def new_turn(self, db, sid, body):
+        # 新轮次的统一入口，防止通过重试或直接提交绕过归档。
+        if db.execute("SELECT 1 FROM session_archives WHERE sid=?", (sid,)).fetchone():
+            raise ValueError("该会话已归档，请先在看板恢复。")
         turn = db.execute(
             "INSERT INTO turns(sid,prompt) VALUES(?,?)", (sid, pack(body))
         ).lastrowid
@@ -216,29 +286,33 @@ class Store:
                               (task_id, chat_sid)).fetchone()
             if task is None:
                 return None
-            head = self.queue_head(db, task_id)
-            queued = db.execute(
-                "SELECT count(*) FROM turns WHERE sid=? AND id>? AND state='ready'",
-                (task_id, head["id"]),
-            ).fetchone()[0] if head else 0
-            # 已结束轮次仍可能有后台作业，按任务归属查询，避免丢失这类正在进行或待核对的工作。
-            jobs = [
-                dict(row) | {"background": bool(row["background"]), "progress": json.loads(row["progress"] or "null")}
+            activity = self.task_activity(db, task_id, task["state"])
+            cursor = db.execute("SELECT coalesce(max(id),0) FROM events WHERE sid=?", (chat_sid,)).fetchone()[0]
+        return {"task_id": task_id, "title": task["title"], **activity,
+                # 以十进制字符串保留 SQLite 事件 ID 的完整精度。
+                "event_cursor": str(cursor)}
+
+    def task_activity(self, db, task_id, session_state):
+        """在调用方的读事务中统一计算任务快照和看板使用的执行状态。"""
+        head = self.queue_head(db, task_id)
+        queued = db.execute(
+            "SELECT count(*) FROM turns WHERE sid=? AND id>? AND state='ready'",
+            (task_id, head["id"]),
+        ).fetchone()[0] if head else 0
+        # 即使轮次结算，后台作业也可能正在执行或需要核对。
+        jobs = [dict(row) | {"background": bool(row["background"]), "progress": json.loads(row["progress"] or "null")}
                 for row in db.execute(
                     """SELECT j.id AS job_id,j.turn AS turn_id,j.name AS tool,j.state,j.background,j.progress
                        FROM jobs j JOIN turns t ON t.id=j.turn
-                       WHERE t.sid=? AND j.state IN ('ready','running','review') ORDER BY j.rowid""", (task_id,),
-                )
-            ]
-            # 静默通知和已退回的轮次不会覆盖用户可见的上一条结果。
-            result = db.execute(
-                """SELECT id AS turn_id,state,json_extract(output,'$.reply') AS reply,error FROM turns
-                   WHERE sid=? AND (state='failed' OR (state='done'
-                         AND coalesce(json_extract(output,'$.silent'),0)=0
-                         AND coalesce(json_extract(output,'$.handed_back'),0)=0))
-                   ORDER BY id DESC LIMIT 1""", (task_id,),
-            ).fetchone()
-            cursor = db.execute("SELECT coalesce(max(id),0) FROM events WHERE sid=?", (chat_sid,)).fetchone()[0]
+                       WHERE t.sid=? AND j.state IN ('ready','running','review') ORDER BY j.rowid""", (task_id,))]
+        # 静默通知和退回的轮次保留上一次对用户可见的结算。
+        result = db.execute(
+            """SELECT id AS turn_id,state,json_extract(output,'$.reply') AS reply,error FROM turns
+               WHERE sid=? AND (state='failed' OR (state='done'
+                     AND coalesce(json_extract(output,'$.silent'),0)=0
+                     AND coalesce(json_extract(output,'$.handed_back'),0)=0))
+               ORDER BY id DESC LIMIT 1""", (task_id,),
+        ).fetchone()
 
         # 以队首和作业的持久状态说明阻塞。队列为空时展示最近一次可见的轮次结算。
         current = None
@@ -257,27 +331,10 @@ class Store:
         else:
             state = result["state"] if result else "idle"
         return {
-            "task_id": task_id, "title": task["title"],
-            "state": "stopped" if task["state"] == "stopped" else state,
+            "state": "stopped" if session_state == "stopped" else state,
             "current_turn": current, "queued_turns": queued, "jobs": jobs,
             "last_result": dict(result) if result else None,
-            # 使用 SSE 的十进制字符串表示，避免浏览器解析大整数后丢失游标精度。
-            "event_cursor": str(cursor),
         }
-
-    def notify_job(self, db, job_id):
-        """已经完成且需要通知的后台作业只登记一次后续轮次。"""
-        job = db.execute("""SELECT j.turn,j.state,t.sid FROM jobs j JOIN turns t ON t.id=j.turn
-                            WHERE j.id=? AND j.background=1 AND j.notify=1
-                            AND j.state IN ('done','failed','review')""", (job_id,)).fetchone()
-        if job:
-            prompt = json.loads(db.execute("SELECT prompt FROM turns WHERE id=?", (job["turn"],)).fetchone()[0])
-            # 插件轮次可以接收任意 JSON 输入。通知需要附加字段，标量和数组作为原值保存在 prompt。
-            if not isinstance(prompt, dict):
-                prompt = {"prompt": prompt}
-            prompt["job_notification"] = {"job_id": job_id, "state": job["state"]}
-            db.execute("UPDATE jobs SET notify=2 WHERE id=?", (job_id,))
-            self.new_turn(db, job["sid"], prompt)
 
     def claim(self, table, ttl, names=(), queue="worker"):
         # 只有队首轮次可以被认领；停在长工具或人工核对上的轮次仍占据队首。
@@ -289,6 +346,7 @@ class Store:
                 row = db.execute(
                     """SELECT t.* FROM turns t JOIN sessions s ON s.id=t.sid
                     WHERE (t.state='ready' OR (t.state='running' AND t.until<=?)) AND s.role=?
+                    AND NOT EXISTS(SELECT 1 FROM session_archives WHERE sid=t.sid)
                     AND NOT EXISTS(SELECT 1 FROM turns p JOIN sessions ps ON ps.id=p.sid
                                    WHERE p.id<t.id AND p.state NOT IN ('done','failed')
                                    AND (p.sid=t.sid OR (s.role='dream' AND ps.role='dream')))
@@ -297,19 +355,21 @@ class Store:
                 ).fetchone()
             elif table == "jobs" and names:
                 placeholders = ",".join("?" for _ in names)
+                remote = ",".join("?" for _ in WORKSPACE_JOBS)
                 # 同一 Workspace 的远端操作按入队顺序执行。结果未知的 Bash 仍占队首，
                 # 等人工确认命令结束后，后续读取才会观察其最终的文件状态。
                 row = db.execute(
                     f"""SELECT j.* FROM jobs j JOIN turns t ON t.id=j.turn
                     WHERE j.name IN ({placeholders})
                     AND (j.state='ready' OR (j.state='running' AND j.until<=?))
-                    AND (j.name NOT IN ('bash','read','read_image') OR NOT EXISTS(
+                    AND NOT EXISTS(SELECT 1 FROM session_archives WHERE sid=t.sid)
+                    AND (j.name NOT IN ({remote}) OR NOT EXISTS(
                         SELECT 1 FROM jobs p JOIN turns pt ON pt.id=p.turn
-                        WHERE p.rowid<j.rowid AND p.name IN ('bash','read','read_image') AND pt.sid=t.sid
+                        WHERE p.rowid<j.rowid AND p.name IN ({remote}) AND pt.sid=t.sid
                         AND p.state IN ('ready','running','review')
                     ))
                     ORDER BY j.rowid LIMIT 1""",
-                    (*names, now),
+                    (*names, now, *WORKSPACE_JOBS, *WORKSPACE_JOBS),
                 ).fetchone()
             else:
                 return None
@@ -322,10 +382,8 @@ class Store:
             ):
                 db.execute("UPDATE jobs SET state='review',error=? WHERE id=?",
                            ("执行结果未知，需要人工核对", row["id"]))
-                if row["background"]:
-                    # 已结束的启动轮次保持终态，后台结果未知通过新通知交给原 Session 核对。
-                    self.notify_job(db, row["id"])
-                else:
+                if not row["background"]:
+                    # 等待这个作业的原轮进入核对。显式后台作业的状态留在作业记录中。
                     db.execute("UPDATE turns SET state='review' WHERE id=?", (row["turn"],))
                 sid = db.execute(
                     "SELECT sid FROM turns WHERE id=?", (row["turn"],)
@@ -336,6 +394,7 @@ class Store:
                     "job.uncertain",
                     {"job": row["id"], "turn": row["turn"], "key": row["key"]},
                 )
+                self.observe_job(db, row["id"], "review")
                 self.task_event(db, sid, row["turn"], "task.review", job_id=row["id"])
                 return None
             claimed = db.execute(
@@ -345,6 +404,14 @@ class Store:
             ).fetchone()
             if table == "turns":
                 self.task_event(db, row["sid"], row["id"], "task.running")
+                if queue == "router":
+                    # 新认领会替换失联尝试的起点；分派事务把本次有效起点写入目标轮次的事件。
+                    db.execute("""INSERT INTO steps(turn,key,spec,state,value)
+                                  VALUES(?,'@run/routing-start','null','done',?)
+                                  ON CONFLICT(turn,key) DO UPDATE SET value=excluded.value""",
+                               (row["id"], pack(time.time_ns())))
+            else:
+                self.observe_job(db, row["id"], "running")
             return dict(claimed)
 
     def resolve(self, turn, key, value):
@@ -354,8 +421,7 @@ class Store:
                                     (turn, key)).fetchone()
             if background:
                 job_id = background[0]
-                db.execute("UPDATE jobs SET state='done',result=?,error=NULL,notify=1 WHERE id=?", (pack(value), job_id))
-                self.notify_job(db, job_id)
+                db.execute("UPDATE jobs SET state='done',result=?,error=NULL WHERE id=?", (pack(value), job_id))
                 return
             row = db.execute(
                 "SELECT * FROM turns WHERE id=? AND state='review'", (turn,)

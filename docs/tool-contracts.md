@@ -6,9 +6,9 @@ Router 和 Worker 共用基础工具，并分别注册协调工具。Worker 还�
 
 ## 初始模型输入与隔离
 
-Router 初始输入包含 `trigger_id`、输入状态 `input_state`、原始消息 `input`、已退回目标 `excluded_tickets`、当前聊天 `thread`、同聊天最近 30 项任务摘要 `related_tickets`、最近 5 条消息和 5 条主会话答复，以及适用的 `job_notification`。群消息的 `input.group_history` 是接收时固化的最近 10 条同群消息。
+Router 初始输入包含 `trigger_id`、输入状态 `input_state`、原始消息 `input`、已退回目标 `excluded_tickets`、当前聊天 `thread`、同聊天最近 30 项任务摘要 `related_tickets`、最近 5 条消息和 5 条主会话答复。群消息的 `input.group_history` 是接收时固化的最近 10 条同群消息。
 
-Worker 初始输入包含 `ticket_id`、`trigger_id`、所属聊天 `thread`、首轮请求 `original_request`、当前 `message`、首轮群聊背景 `group_history`、`segments`、任务备注 `notes` 及适用的 `job_notification`。跨轮模型轨迹由 Pi 保存到 `agent_contexts`。订阅工具使用此处的 `thread`。退回的轮次不进入任务历史。后续输入和执行中插话在进入业务模型前，另做一次“是否属于原任务”的结构化模型判断。
+Worker 初始输入包含 `ticket_id`、`trigger_id`、所属聊天 `thread`、首轮请求 `original_request`、当前 `message`、首轮群聊背景 `group_history`、`segments` 和任务备注 `notes`。跨轮模型轨迹由 Pi 保存到 `agent_contexts`。订阅工具使用此处的 `thread`。退回的轮次不进入任务历史。后续输入和执行中插话在进入业务模型前，另做一次“是否属于原任务”的结构化模型判断。
 
 消息投影包含 `message_id`、`sender_id`、`text`、`source`、UTC 时间 `at` 和 `meta`。`meta.parentId` 指直接回复的消息，`rootId` 指话题根消息，`threadId` 为原生线程 ID。Router 的 `input.replies_to` 和 Worker 的 `replies_to` 带直接引用 ID、有界原文摘要及全文读取资源。只有本聊天、同来源中已收录的原文会进入摘要。
 
@@ -22,7 +22,7 @@ Worker 初始输入包含 `ticket_id`、`trigger_id`、所属聊天 `thread`、�
 | `read` | `file_path`，首行 `offset=1`，首行字符位置 `column=0`，行数 `limit=2000`（1–2000） | 返回带行号的 `text`、`file_path` 和 `total_lines`。续读时同时传回 `next_offset` 和 `next_column`，两个游标为 null 表示读完。UTF-8 文件上限 2 MiB，每页含行号最多 64,000 字符。 |
 | `read_image` | `file_path: string` | 工具文字消息带路径和原图 `width`、`height`；单独的用户消息包含 `image_url` 图片块。文件上限 16 MiB，转换成最长边 1568 像素的 JPEG，供支持图片的模型读取。 |
 | `read_archive` | 同 `read` 的路径及分页参数 | 在本机按相同分页协议读取系统生成的对话和工具原文。路径必须是当前 Session 的 `.transcripts/*.jsonl` 或 `.task_outputs/tool-results/*.txt`。 |
-| `bash` | 必填 `description: string`、`command: string`；`timeoutMs: int=300000`，1–300000；`workdir: string=null`；`run_in_background: bool=false` | `job_id`、`type`、`state`；完成后带 `result`，其中含 `stdout`、`stderr`、`exit_code`、`timed_out`；宿主运行失败时带 `error`。后台模式立即返回；前台最多等待 5 秒，未结束则返回 Job ID，之后单独通知。命令最长 16,384 字符。 |
+| `bash` | 必填 `description: string`、`command: string`，可选 `timeoutMs: int=300000`，1–300000、`workdir: string=null`、`run_in_background: bool=false` | `job_id`、`type`、`state`。完成后带 `result`，其中包含 `stdout`、`stderr`、`exit_code`、`timed_out`。默认在原轮次等待作业结算，显式后台模式立即返回 Job ID。命令最长 16,384 字符。 |
 | `job_list` | `{}` | `items`：当前 Session 的作业 ID、类型、状态，以及已有的结果、错误、进度。 |
 | `job_output` | `job_id: string`；`wait: bool=false`；`timeout_ms: int=5000`，0–5000 | 指定 Job 的状态、已有完整输出、错误、进度。可等待最多 5 秒。本实现读取已保存的输出，不提供 DSH 的增量输出游标。 |
 | `job_kill` | `job_id: string`，可选 `reason: string` | 已排队的后台作业可立即取消。运行中的 Bash 返回 `cancel_requested: true`，远端进程确认退出后结算。沙箱和已写入文件保留。已结束或待核对的作业保持原状态。 |
@@ -31,7 +31,7 @@ Worker 初始输入包含 `ticket_id`、`trigger_id`、所属聊天 `thread`、�
 
 同一 Session 的 `bash`、`read` 和 `read_image` 依次执行。文件工具跟随 Workspace 内的符号链接，拒绝越界目标和特殊文件。Bash 每次启动独立进程，命令结束后回收该作业用户的子进程。文件和用户目录里的安装内容留在同一沙箱，单次命令的 `cd` 和 `export` 仅在该命令中生效。
 
-Bash 结果未知时进入 `review`，暂停该 Workspace 后续远端作业。进度保留已取得的沙箱 ID 和远端进程 ID。核实原命令已经停止并检查远端文件后，用 `Store.resolve(turn, key, value)` 保存确认结果。读文件作业可在失联后重试。后台通知持久化为原 Session 的新轮次，已在前一轮读取并汇报的结果会过滤重复通知。
+Bash 结果未知时进入 `review`，暂停该 Workspace 后续远端作业。进度保留已取得的沙箱 ID 和远端进程 ID。核实原命令已经停止并检查远端文件后，用 `Store.resolve(turn, key, value)` 保存确认结果。读文件作业可在失联后重试。后台作业状态与结果保存在 Job，可用 `job_output` 查询。
 
 ## 主动整理上下文
 
@@ -75,7 +75,6 @@ Bash 结果未知时进入 `review`，暂停该 Workspace 后续远端作业。�
 
 | 工具 | 传入参数 | 返回给模型及实际动作 |
 | --- | --- | --- |
-| `orchestrator_ack` | `trigger_id`、`text`，1–1000 字 | 保存面向该输入的确认回复，返回 `status: pending`。 |
 | `orchestrator_trigger_handback` | `trigger_id`、`reason`，1–300 字 | 原输入保留 trigger ID，清除当前任务归属，将当前任务加入排除集合，重新排入 Router；返回 `queued`、`routing_turn`。当前输入退回后结束该轮；错投插话退回后原工作继续。任务首轮不能退回；当前输入已经启动工具作业时拒绝退回。 |
 | `orchestrator_report` | `state: progress/ready/blocked/failed/dropped`、`summary`，1–4000 字；可选 `human_action` | 保存 Worker 报告和任务级进度，更新任务业务状态，向 Router 主会话排入持久化通知，返回 `reported`、`notification: orchestrator`。普通报告由主会话静默消费；需要人工动作时由主会话发送问题。此业务状态不代替 Turn/Job 的执行状态。 |
 | `orchestrator_thread_follow` | `thread`、`reason`，1–300 字 | 为本任务订阅当前聊天，返回 `followed`、`thread`。此后普通群消息保存到任务备注，不因此自动唤醒 Worker。 |

@@ -17,10 +17,10 @@ replies_to 是当前消息引用的摘要，用其中 read 读取原文；也可
 analyze_text 无参数，原文分段由程序从持久化输入读取。用户要求统计时必须调用工具，不要重新抄写文本。
 bash、read 和 read_image 共用本 Session 的 E2B Workspace。业务文件路径使用 /workspace 或相对路径。需要使用前一个 Job 生成的文件时，先确认该 Job 已完成。
 系统归档的对话和工具原文使用 read_archive 及系统提示里的相对路径读取。
-写文件可用 bash。命令较长时 run_in_background=true，之后用 job_output 查看。
-后台 Job 完成会单独通知，不要反复轮询等待。若结果已在前一轮汇报，系统会去重该通知。
+写文件可用 bash。默认在本轮等待 Bash 结算。显式后台执行时，在本轮用 job_output 获取结果后再给最终答复。
 Job 进入 review 表示上次执行结果未知，先汇报需要人工核对，不能另起相同命令重跑。
-使用 orchestrator_report 报告进展、完成、阻塞或失败，最终使用自然语言给用户答复。
+使用 orchestrator_report 记录看板进展、完成、阻塞或失败。飞书只发送最终答复，需要用户操作时把问题写进最终答复。
+repository_workspace 有内容时，源码已按给出的基准提交放入工作区；完成改码后报告 ready 和修改摘要。系统会另行验收、发布并回复实际结果。
 一轮内已经发起的工具输入固定，插话中与当前任务有关的要求用于后续步骤和报告。
 任务中发现明确的项目事实、团队约定或已经验证的可复用经验时，调用 memory_stage。
 每次提交一条结论，写清适用条件。事实引用 trigger_id 和用户原句，经验引用失败、修复、重测三个 Job ID。
@@ -38,12 +38,6 @@ Job 进入 review 表示上次执行结果未知，先汇报需要人工核对�
 
 def run_turn(ctx):
     toolbox = Toolbox(ctx, "worker")
-    notification = ctx.prompt.get("job_notification")
-    if notification:
-        # 原轮已经读取并汇报的后台结果不再产生第二份用户回复。
-        history = ctx.history()
-        if any(notification["job_id"] in result.get("observed_jobs", []) for _, result in history):
-            return {"silent": True}
     if not toolbox.belongs("scope.current", ctx.prompt):
         result = toolbox.execute("handback.current", "orchestrator_trigger_handback", json.dumps({
             "trigger_id": ctx.prompt["trigger_id"], "reason": "后续请求超出原任务范围，需要重新研判",
@@ -52,9 +46,25 @@ def run_turn(ctx):
             raise RuntimeError("消息退回失败，需要核对路由状态")
         return {"handed_back": True}
 
+    def repository_context(db):
+        return db.execute(
+            "SELECT turn, repository, base_commit, base_branch FROM github_deliveries WHERE sid=?",
+            (ctx.session_id,),
+        ).fetchone()
+
+    # 首轮只有在专属工作区就绪后才让模型开始业务操作，随后沿用同一工作区。
+    with ctx.store.connection() as db:
+        task = repository_context(db)
+    first_delivery = task is not None and task["turn"] == ctx.id
+    if first_delivery:
+        workspace = ctx.run_job("github.prepare", "github_prepare", {}, replay="safe")
+        if workspace.get("error"):
+            return delivery_reply(workspace)
+
     def context(db):
         original = ctx.initial_prompt()
         notes = json.loads(db.execute("SELECT notes FROM sessions WHERE id=?", (ctx.session_id,)).fetchone()[0])
+        repository = repository_context(db)
         # 订阅工具使用聊天的内部 ID。只向 Worker 提供所属聊天的 ID，不扩展它的读取权限。
         return {"ticket_id": ctx.session_id, "thread": toolbox.coordinator.chat_sid,
                 "trigger_id": ctx.prompt.get("trigger_id"),
@@ -63,11 +73,15 @@ def run_turn(ctx):
                 "replies_to": ctx.prompt.get("replies_to"),
                 # 完整模型轨迹由 Pi 会话上下文管理，不再重复拼接最近五轮业务结果。
                 "group_history": original["group_history"],
-                "segments": ctx.prompt.get("segments"), "notes": notes, "job_notification": notification}
+                "repository_workspace": (
+                    {key: repository[key] for key in ("repository", "base_commit", "base_branch")}
+                    if repository else None
+                ),
+                "segments": ctx.prompt.get("segments"), "notes": notes}
 
     frozen = ctx.atomic("worker.context", ctx.prompt, context)
     memory = {}
-    if frozen["trigger_id"] and not notification and not ctx.prompt.get("context_only"):
+    if frozen["trigger_id"] and not ctx.prompt.get("context_only"):
         current = frozen["message"]["text"]
         # Dream 的查询多样性和深查意图都取实际用户输入。近期信息只选两个已结算用户问题。
         ctx.atomic("memory.signal.initial", None, lambda db: record_query(ctx, "initial", current))
@@ -82,7 +96,33 @@ def run_turn(ctx):
                       memory_snapshot=memory.get("recall_file"))
     if toolbox.analysis is not None:
         result["analysis"] = toolbox.analysis
-    result["observed_jobs"] = sorted(toolbox.builtins.completed_jobs)
-    if ctx.prompt.get("context_only") or (toolbox.report and toolbox.report.get("human_action")):
+    if toolbox.report and toolbox.report.get("human_action"):
+        # 人工依赖作为本次已结算轮次的最终回复，沿用对应飞书原消息和投递记录。
+        result["reply"] = toolbox.report["human_action"]
+    if ctx.prompt.get("context_only"):
         result["silent"] = True
+    if (first_delivery and not result.get("handed_back") and not result.get("silent")
+            and (not toolbox.report or toolbox.report["state"] == "ready")):
+        summary = (toolbox.report or {}).get("summary") or result.get("reply") or "完成飞书改码任务。"
+        verification = ctx.run_job("github.verify", "github_verify", {}, replay="safe")
+        if verification.get("error"):
+            return delivery_reply(verification)
+        delivered = ctx.run_job("github.publish", "github_publish", {"summary": summary[:4000]}, replay="safe")
+        return delivery_reply(delivered, summary=summary, verification=verification)
     return result
+
+
+def delivery_reply(result, *, summary=None, verification=None):
+    """飞书回复依据宿主已结算的数据，模型文字不能替代 PR 或测试证明。"""
+    if result.get("error"):
+        text = result["error"]
+        if result.get("branch"):
+            text += f"\n已确认推送分支 {result['branch']}。"
+        output = (result.get("stderr") or result.get("stdout") or "").strip()
+        if result.get("command"):
+            text += f"\n验收命令：{result['command']}，退出码 {result.get('exit_code', '未知')}。"
+        if output:
+            text += f"\n{output[-1200:]}"
+    else:
+        text = f"Draft PR {result['url']}\n\n{summary}\n\n验收命令：{verification['command']}，退出码 0。"
+    return {"reply": text, "github_delivery": result}

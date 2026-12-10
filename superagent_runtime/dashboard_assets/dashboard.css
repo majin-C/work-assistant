@@ -1,0 +1,270 @@
+:root {
+  font-family: Inter, "Segoe UI", "Microsoft YaHei", sans-serif;
+  color: #222939;
+  background: #e9ebf0;
+  --muted: #606a7c;
+  --line: #dce0e8;
+  --accent: #3c578d;
+  --paper: #fbfcfe;
+  --radius: 16px;
+}
+* { box-sizing: border-box; }
+[hidden], .toolbar:empty, #sessions:empty { display: none !important; }
+body {
+  margin: 0;
+  min-height: 100dvh;
+  display: grid;
+  grid-template-columns: 208px minmax(0, 1fr);
+  background: linear-gradient(150deg, #f2f3f6 5%, #e3e6ed 68%, #dbe0e9);
+}
+a { color: inherit; text-decoration: none; }
+:focus-visible { outline: 2px solid #4566a2; outline-offset: 3px; }
+button, select { font: inherit; color: inherit; cursor: pointer; }
+button, select, .pagination a {
+  min-height: 36px; padding: 7px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--paper);
+}
+button:disabled { opacity: .55; cursor: default; }
+button:not(:disabled):hover, .pagination a:hover { border-color: #a6b2c6; }
+.primary { border-color: #344e82; color: white; background: #344e82; }
+.primary:not(:disabled):hover { background: #28406e; }
+h1, h2, h3, p { margin: 0; }
+small { font-size: 12px; }
+
+/* 桌面侧栏独立于看板滚动。窄屏同样保留全部导航链接。 */
+.sidebar {
+  position: sticky; top: 0; z-index: 2; height: 100dvh; padding: 23px 14px 16px; display: flex; flex-direction: column;
+  border-right: 1px solid #fff; background: #f1f2f6d9;
+}
+.brand { display: flex; align-items: center; gap: 10px; padding: 3px 7px 23px; }
+.brand strong { display: block; font-size: 16px; letter-spacing: -.035em; }
+.brand small { display: block; margin-top: 3px; color: var(--muted); }
+.brand-mark {
+  display: grid; place-items: center; width: 35px; height: 35px; border: 1px solid #697fa7; border-radius: 11px;
+  color: white; font-size: 20px; font-weight: 750; background: linear-gradient(145deg, #7086ae, #314b79);
+  box-shadow: 0 3px 7px #38568330, inset 0 1px 1px #ffffff81;
+}
+.nav-group { display: grid; gap: 4px; border-top: 1px solid var(--line); padding: 14px 0; }
+.nav-group p { padding: 0 9px 4px; color: var(--muted); font-size: 12px; font-weight: 650; }
+.nav-group a {
+  display: flex; align-items: center; gap: 9px; padding: 10px 9px; border: 1px solid transparent;
+  border-radius: 10px; color: #505c71; font-size: 14px;
+}
+.nav-group a:hover { background: #ffffffa3; }
+.nav-group a[aria-current="page"] {
+  color: #304b7e; background: #fbfcff; border-color: white; font-weight: 700; box-shadow: 0 2px 6px #3544660c;
+}
+.nav-icon { width: 15px; height: 15px; position: relative; flex: none; border: 1px solid; border-radius: 3px; }
+.board-icon::before { content: ""; position: absolute; inset: 3px 6px; border-left: 1px solid; }
+.flow-icon { border: 0; background: linear-gradient(currentColor, currentColor) 3px 7px / 9px 1px no-repeat; }
+.flow-icon::before, .flow-icon::after {
+  content: ""; position: absolute; top: 5px; width: 5px; height: 5px; border: 1px solid; border-radius: 2px; background: #fbfcfe;
+}
+.flow-icon::after { right: 0; }
+.memory-icon::before { content: ""; position: absolute; inset: 3px 3px 4px; border-block: 1px solid; }
+.sidebar-footer { margin-top: auto; display: grid; gap: 8px; }
+.sidebar-footer > .connection { padding-inline: 8px; }
+.github-account { position: relative; min-width: 0; }
+.github-trigger {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px;
+  padding: 8px; min-height: 52px; border: 1px solid #fff; border-radius: 16px;
+  background: #f8f9fbe0; color: #26334b; cursor: pointer; list-style: none;
+}
+.github-trigger::-webkit-details-marker { display: none; }
+.github-trigger:hover, .github-account[open] .github-trigger { background: #fff; }
+.github-avatar {
+  display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%;
+  background: #596f96;
+}
+.github-account-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.github-chevron {
+  display: grid; place-items: center; width: 24px; height: 24px; border: 1px solid #dfe4ed;
+  border-radius: 8px; color: #586987; background: #f4f6fa;
+}
+.github-chevron::before {
+  content: ""; width: 6px; height: 6px; border-top: 1.5px solid; border-right: 1.5px solid;
+  transform: translateY(1px) rotate(-45deg);
+}
+.github-account[open] .github-chevron::before { transform: translateY(-1px) rotate(135deg); }
+
+/* 桌面面板向上展开并覆盖侧栏，窄屏改由正常文档流承载内容。 */
+.github-settings-panel {
+  position: absolute; left: 0; bottom: calc(100% + 8px); width: max(100%, 184px);
+  max-height: calc(100dvh - 92px); overflow: auto;
+  border: 1px solid #fff; border-radius: 16px; background: #f7f8fb;
+  box-shadow: 0 10px 26px #27375424;
+}
+.github-settings-panel p { color: var(--muted); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.github-settings-panel p[data-state="failed"], .github-settings-panel p[data-state="mismatch"] { color: #943f2d; }
+.github-settings-status { padding: 9px 12px; border-top: 1px solid #e2e6ef; }
+.github-menu-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
+  padding: 10px 13px; min-height: 40px; border: 0; border-radius: 0;
+  background: transparent; color: #26334b; font-size: 13px; font-weight: 650; text-align: left;
+}
+.github-menu-row + .github-menu-row, .github-device { border-top: 1px solid #e2e6ef; }
+.github-menu-row::after {
+  content: ""; flex: none; width: 6px; height: 6px; border-top: 1.5px solid; border-right: 1.5px solid;
+  transform: rotate(45deg);
+}
+.github-menu-row:not(:disabled):hover { border-color: #e2e6ef; background: #eef2f9; }
+.github-menu-row:focus-visible { outline-offset: -3px; }
+.menu-logout { color: #a33f45; }
+.github-device { display: grid; gap: 7px; align-items: start; padding: 10px 12px 12px; }
+/* 侧栏正常宽度下将复制按钮放在授权码旁，放大页面时允许换行。 */
+.github-code-row { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.github-code-row code { padding: 4px 5px; background: #fff; border-radius: 5px; font-size: 14px; user-select: all; }
+.github-code-row button { min-height: 32px; padding: 5px 7px; font-size: 12px; white-space: nowrap; }
+.github-copy-status:empty { position: absolute; }
+.github-authorize {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  min-height: 32px; padding: 6px 9px; border: 1px solid transparent; border-radius: 9px; font-size: 12px; font-weight: 650;
+}
+.connection { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; }
+.connection::before, .column-title h2::before {
+  content: ""; width: 7px; height: 7px; border-radius: 50%; background: #919bad; flex: none;
+}
+.connection[data-state="online"]::before { background: #488d77; }
+.connection[data-state="offline"]::before { background: #be634f; }
+
+.workspace { min-width: 0; padding: 24px clamp(16px, 2.3vw, 34px) 28px; }
+.page-header {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px 24px;
+  min-height: 108px; padding: 19px 22px; border: 1px solid #ffffffcf; border-radius: var(--radius);
+  background: #f9fafcd9; box-shadow: 0 3px 12px #37425f09;
+}
+.heading { min-width: 0; overflow-wrap: anywhere; }
+.heading h1 { font-size: clamp(22px, 2.15vw, 30px); letter-spacing: -.035em; }
+.heading p { margin-top: 6px; font-size: 13px; color: var(--muted); }
+.back { display: inline-block; margin-bottom: 7px; color: var(--accent); font-size: 13px; }
+.back:hover { text-decoration: underline; }
+.meta, .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.meta { margin-top: 10px; color: var(--muted); font-size: 13px; }
+.toolbar { min-height: 42px; margin-top: 13px; font-size: 13px; }
+.toolbar label { color: var(--muted); }
+.session-links { display: flex; flex-wrap: wrap; gap: 5px; padding: 4px; border: 1px solid #e0e4eb; border-radius: 11px; background: #edf0f5; }
+.session-link { display: inline-flex; align-items: center; gap: 6px; padding: 7px 8px; border-radius: 7px; font-size: 12px; color: #536078; }
+.session-link strong { color: #253651; font-variant-numeric: tabular-nums; }
+.session-link:hover, .session-link[aria-current="page"] { background: white; color: var(--accent); }
+#view { margin-top: 15px; min-width: 0; }
+.notice { margin-top: 13px; padding: 9px 12px; border: 1px solid #d9c39e; background: #fff7e9; border-radius: 10px; color: #6d4e21; font-size: 13px; }
+
+/* 对照列使用等宽布局。状态保留文字标签，颜色只作辅助。 */
+.board { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.lane {
+  padding: 13px; min-height: max(310px, calc(100dvh - 236px)); min-width: 0;
+  border: 1px solid #ffffffd9; border-radius: var(--radius); box-shadow: inset 0 1px 1px #ffffffb5;
+  background: linear-gradient(178deg, #f3f5f996, #dce1eaa1);
+}
+.column-title { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 1px 2px 12px; }
+.column-title h2 { display: flex; align-items: center; gap: 8px; font-size: 15px; }
+.lane[data-tone="queued"] h2::before { background: #7181a0; }
+.lane[data-tone="active"] h2::before { background: #b77c30; }
+.lane[data-tone="closed"] h2::before { background: #548d78; }
+.count { min-width: 25px; padding: 2px 7px; border-radius: 20px; background: #dce2ec; color: #3b4860; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; }
+.cards { display: grid; gap: 8px; }
+.card {
+  display: block; padding: 12px; min-width: 0; border: 1px solid #fff; border-radius: 11px;
+  background: linear-gradient(120deg, #f8f9fc, #fff); box-shadow: 0 2px 6px #37436110; overflow-wrap: anywhere;
+}
+a.card:hover, a.card[aria-current="page"] { border-color: #8499bb; background: #fff; }
+.card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 7px; }
+.card-title { font-size: 14px; font-weight: 700; line-height: 1.45; min-width: 0; }
+.secondary, .card p { color: var(--muted); font-size: 12px; line-height: 1.6; }
+.card p + p { margin-top: 2px; }
+.badge {
+  display: inline-block; flex: none; padding: 3px 7px; border-radius: 7px; background: #e7ecf5; color: #3c5074;
+  font-size: 11px; line-height: 1.4; font-weight: 650; white-space: nowrap;
+}
+.badge[data-state="done"] { background: #e2f0e8; color: #315e4d; }
+.badge[data-state="failed"], .badge[data-state="interrupted"] { background: #f7e3e5; color: #903b46; }
+.badge[data-state="waiting"], .badge[data-state="review"] { background: #f5ead6; color: #795312; }
+.badge[data-state="idle"], .badge[data-state="stopped"] { background: #ebedf1; color: #566171; }
+.empty { padding: 24px 12px; color: var(--muted); font-size: 13px; text-align: center; }
+.lane .empty { border: 1px dashed #c9d0dd; border-radius: 10px; margin-top: 6px; }
+.queue-summary { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 2px 10px; }
+.support { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 13px; }
+.support > * { padding: 8px 10px; border: 1px solid white; border-radius: 9px; background: #f6f8fcbf; color: #475671; font-size: 12px; }
+a.support-item:hover { border-color: #8499bb; }
+.pagination { display: flex; justify-content: center; align-items: center; gap: 12px; margin-top: 16px; color: var(--muted); font-size: 13px; }
+
+.surface { border: 1px solid white; border-radius: var(--radius); padding: 14px; background: #f8f9fdd9; min-width: 0; }
+.surface h2 { font-size: 16px; margin-bottom: 10px; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { padding: 11px; text-align: left; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); white-space: nowrap; }
+tbody tr:last-child td { border-bottom: 0; }
+.duration { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.mono { font-family: Consolas, monospace; }
+.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 14px; align-items: start; }
+.section-gap { margin-top: 13px; }
+/* 会话归档和恢复按钮与后端返回的阻塞原因放在同一行。 */
+.session-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; margin-bottom: 8px; }
+.session-actions p:empty { display: none; }
+.task-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 13px; overflow-wrap: anywhere; }
+.task-row a { color: var(--accent); }
+.task-row a:hover { text-decoration: underline; }
+.note-card .claim { color: #25314a; font-size: 14px; }
+.note-card button { margin-top: 9px; min-height: 32px; font-size: 12px; }
+.note-card details { margin-top: 8px; color: var(--muted); font-size: 12px; }
+.note-card summary { cursor: pointer; }
+.note-card ul { margin: 6px 0; padding-left: 18px; }
+.note-card li + li { margin-top: 4px; }
+dialog {
+  width: min(760px, calc(100% - 24px)); max-height: calc(100dvh - 24px); padding: 0;
+  color: inherit; border: 1px solid white; border-radius: var(--radius); background: #f3f5fa; box-shadow: 0 18px 70px #1e2c4d46;
+}
+dialog::backdrop { background: #17223272; }
+.dialog-inner { padding: 20px; }
+.dialog-inner h2 { margin-bottom: 14px; font-size: 18px; }
+.dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 15px; }
+#publish-status { margin-top: 10px; font-size: 13px; color: #883c47; }
+
+/* 模型配置沿用原生弹窗的遮罩和键盘行为，内容在窄屏上仍能独立滚动。 */
+.model-dialog { width: min(590px, calc(100% - 24px)); background: #f8f9fc; border-radius: 20px; }
+.model-dialog-header, .model-dialog-footer {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 13px clamp(16px, 4vw, 24px);
+}
+.model-dialog-header { border-bottom: 1px solid var(--line); }
+.model-dialog-header h2 { font-size: 18px; }
+.model-dialog-close { min-width: 34px; min-height: 34px; padding: 3px 10px; font-size: 19px; color: var(--muted); }
+.model-dialog-body { padding: 19px clamp(16px, 4vw, 24px); }
+.model-dialog-body h3 { margin-bottom: 5px; font-size: 15px; }
+.model-dialog-body p, .model-dialog-footer p { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.model-dialog fieldset {
+  display: grid; gap: 7px; min-width: 0; margin: 15px 0 0; padding: 0; border: 0;
+}
+.model-dialog label { font-size: 13px; font-weight: 650; }
+.model-dialog label:not(:first-child) { margin-top: 7px; }
+.model-dialog input {
+  width: 100%; min-height: 38px; padding: 8px 10px; border: 1px solid var(--line);
+  border-radius: 9px; background: #fff; color: inherit; font: inherit; font-size: 14px;
+}
+.model-dialog-footer { flex-wrap: wrap; justify-content: flex-end; border-top: 1px solid var(--line); }
+.model-dialog-footer p { flex: 1 1 200px; overflow-wrap: anywhere; }
+.model-dialog-footer p:empty { display: none; }
+
+@media (max-width: 1000px) {
+  body { grid-template-columns: 176px minmax(0, 1fr); }
+  .lane { padding: 10px; }
+  .board { gap: 9px; }
+}
+@media (max-width: 780px) {
+  body { display: block; }
+  .sidebar { height: auto; position: static; padding: 10px 12px; border: 0; border-bottom: 1px solid white; gap: 4px; }
+  .brand { padding: 1px 4px 7px; }
+  .sidebar nav { display: flex; flex-wrap: wrap; gap: 4px; }
+  .nav-group { display: flex; padding: 0; border: 0; }
+  .nav-group p { display: none; }
+  .nav-group a { padding: 7px; }
+  .sidebar-footer { padding: 3px 4px 0; border: 0; }
+  .github-settings-panel { position: static; width: 100%; max-height: none; margin-top: 8px; }
+  .workspace { padding: 12px; }
+  .page-header { padding: 13px; }
+  .board { grid-template-columns: repeat(3, minmax(205px, 1fr)); overflow-x: auto; padding: 1px 1px 5px; }
+  .lane { min-height: 250px; }
+}
+@media (max-width: 560px) {
+  .split { grid-template-columns: minmax(0, 1fr); }
+}

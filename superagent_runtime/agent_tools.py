@@ -123,6 +123,4 @@ class Toolbox:
                     return {"error": str(exc)}
 
             value = self.ctx.effect(key, call, inputs=[name, args.model_dump()], replay="safe")
-        if isinstance(value, dict) and value.get("state") in ("done", "failed") and "job_id" in value:
-            self.builtins.completed_jobs.add(value["job_id"])
         return value

@@ -58,7 +58,7 @@ flowchart LR
 | `steps` | 模型调用、工具调用和模型边界的输入及已提交结果。恢复时按轮次与步骤键复用。 |
 | `agent_contexts` | `sid` 对应独立 Pi 会话；`turn` 标识最新提交轮次；`messages` 保存模型消息、工具调用结果及压缩摘要。通过租约事务与 `pi.commit` 检查点同时提交。 |
 | `workspace_sandboxes` | `sid` 是 Workspace 身份，`sandbox_id` 用于跨进程重连同一个 E2B 沙箱，`initialized` 记录业务目录和受限用户是否初始化完成。 |
-| `jobs` | 工具名、参数、回放策略、状态、租约、检查点、`result/error`、后台标记 `background` 及通知状态 `notify`。 |
+| `jobs` | 工具名、参数、回放策略、状态、租约、检查点、`result/error` 及后台标记 `background`。 |
 | `events` | 状态变更与可重放结果。API 按聊天 Session 推送相关事件。 |
 
 `messages` 的字段按执行阶段使用。
@@ -79,7 +79,7 @@ flowchart LR
 | --- | --- |
 | Agent Worker 中断 | 租约到期后可再次认领原 Turn。从入口重新执行，已经提交的模型和工具步骤直接复用。过期执行者的迟到提交会被拒绝。 |
 | 等待型工具 `analyze_text`、`read`、`read_image` | 登记工具作业时把原 Turn 设为 `waiting`，释放当前 Worker。工具保存结果后让原 Turn 回到 `ready`。等待期间同 Session 后续轮次仍排在原轮次之后。 |
-| 后台 Bash | 登记稳定 Job ID。前台模式最多等五秒，随后可转为后台。作业结算后按需在原 Session 排入通知轮次。 |
+| Bash | 默认挂起原轮等待作业结果。显式后台模式立即返回稳定 Job ID，结果保存到原作业。 |
 | 工具进程在运行中失联 | 可回放的文本统计按最后保存的分段进度重跑。Bash 结果未知时进入 `review`，核对后用 `Store.resolve()` 保存确认结果。 |
 | HTTP 订阅断开或飞书发送失败 | SSE 通过 `Last-Event-ID` 续读。飞书投递记录保留稳定请求 ID 和重试时间。 |
 

@@ -17,6 +17,9 @@ from .store import pack
 LOGGER = logging.getLogger(__name__)
 MARKER = "<!-- superagent-memory "
 MAX_RECALL_CHARS = 1600
+MAX_PUBLISHED_CHARS = 10_000
+# 候选文件名由 Worker 会话、轮次及工具步骤组成。仪表板仅允许访问这类标识。
+CANDIDATE_ID = r"[0-9a-f]{32}-[1-9][0-9]*-[A-Za-z0-9_.-]{1,128}"
 # 共享条目只接受短结论。已知的密钥形态再由程序拦一次，避免把工具输出原样存入记忆。
 SECRET = re.compile(
     r"(?i)\b(?:api[_ -]?key|password|access[_ -]?token|client[_ -]?secret|密码|密钥)\s*[:=]\s*\S+"
@@ -111,6 +114,33 @@ def memory_key(note):
     return (*parts, normalized(note.conditions)) if note.kind == "experience" else parts
 
 
+def existing_memory_key(note, entries):
+    """事实和约定使用同一实体与属性定位目标，保留已有条目的类型和版本序列。"""
+    key = memory_key(note)
+    if key not in entries and note.kind != "experience":
+        alternate = ("team_convention" if note.kind == "project_fact" else "project_fact", *key[1:])
+        if alternate in entries:
+            return alternate
+    return key
+
+
+def revise_entry(candidate, old, action, observed, evidence):
+    """手动与自动发布共享版本和来源更新规则；合并证据时保留现有结论。"""
+    provenance = {"task_id": candidate.task, **evidence}
+    if action == "merge":
+        refs = old.evidence if provenance in old.evidence else [*old.evidence, provenance]
+        words = list(dict.fromkeys(old.keywords + candidate.note.keywords))[:8]
+        revised = old.model_copy(update={"evidence": refs, "keywords": words, "observed": max(old.observed, observed)})
+        if revised != old:
+            revised.version += 1
+        return revised
+    note = candidate.note.model_dump(exclude={"evidence"})
+    if old:
+        note["kind"] = old.kind
+    return Entry(**note, id=old.id if old else candidate.id, version=old.version + 1 if old else 1,
+                 observed=observed, evidence=[provenance])
+
+
 def marker(data):
     # 元数据固定占一行 Markdown 注释。引文中的段落符用 JSON 转义，解码后仍保留原文。
     escapes = str.maketrans({"<": "\\u003c", ">": "\\u003e", "\u0085": "\\u0085",
@@ -127,10 +157,10 @@ def read_marker(line):
     return data
 
 
-def atomic_write(path, content):
-    """刷新并关闭同目录临时文件后再替换，Windows 上也不会暴露半份 Markdown。"""
+def atomic_write(path, content, *, prefix=".memory-"):
+    """刷新并关闭同目录临时文件后再替换，读者始终看到完整内容。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".memory-", delete=False) as temporary:
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=prefix, delete=False) as temporary:
         temporary_path = path.parent / os.path.basename(temporary.name)
         try:
             temporary.write(content.encode("utf-8"))
@@ -195,6 +225,24 @@ def published_text(entries, dream_id):
         identity = entry.model_dump(exclude={"claim", "conditions"})
         blocks.append(f"## {entry.entity} · {entry.attribute}\n{marker(identity)}\n{note_lines(entry)}")
     return "\n\n".join(blocks) + "\n"
+
+
+def replace_published(root, previous_id, content):
+    """在发布锁内替换正文；覆盖旧标记前保存收据，供中断的发布补完归档。"""
+    if previous_id and re.fullmatch(r"[0-9a-f]{32}", previous_id):
+        directory = root / "dream" / previous_id
+        if (directory / "plan.md").is_file():
+            atomic_write(directory / "published.md", f"# 已发布\n{previous_id}\n")
+    elif previous_id and re.fullmatch("manual-" + CANDIDATE_ID, previous_id):
+        directory = root / "manual" / previous_id.removeprefix("manual-")
+        atomic_write(directory / "published.md", f"# 已发布\n{previous_id}\n")
+    atomic_write(root / "MEMORY.md", content)
+
+
+def manually_published(root, publication_id, candidate_id):
+    """正文已提交后即视为发布完成，归档中断时 Dream 也不会再次处理该候选。"""
+    return (publication_id == f"manual-{candidate_id}"
+            or (root / "manual" / candidate_id / "published.md").is_file())
 
 
 def read_note(lines):

@@ -7,9 +7,11 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
 from superagent_runtime import Store, chat_agent, dream, dream_history, dream_ranking, llm, memory, run_worker
 from superagent_runtime.agent_tools import ScopeJudgment, Toolbox
+from superagent_runtime.api import create_app
 from superagent_runtime.feishu import FeishuGateway
 from superagent_runtime.memory_retrieval import EmbeddingEndpoint
 from superagent_runtime.router import Router
@@ -112,12 +114,49 @@ def experience_args(ctx, *, same_directory=True):
         ("test-project", ".", 1), ("repair-project", ".", 0),
         ("test-project", "." if same_directory else "different", 0),
     )):
-        job = ctx.start_job(f"job-{index}", "bash", {"command": command, "cwd": cwd}, notify=False)
+        job = ctx.start_job(f"job-{index}", "bash", {"command": command, "cwd": cwd})
         job_ids.append(job["job_id"])
         assert run_worker(ctx.store, tools={"bash": lambda *args: {"exit_code": code, "timed_out": False}}, once=True)
     return {"kind": "experience", "entity": "示例项目", "attribute": "测试失败处理",
             "claim": "测试找不到项目时先执行 repair-project", "conditions": "项目根目录",
             "evidence": dict(zip(("failure_job_id", "repair_job_id", "retest_job_id"), job_ids))}
+
+
+def test_dashboard_memory_manual_publish_and_dream_queue(tmp_path):
+    """使用真实来源轮次验证零信号发布、陈旧的预览、重复提交和 Dream 结果。"""
+    store = Store(tmp_path / "db", memory_dir=tmp_path / "mem")
+    worker_task(store, "job", "测试并记录修复")
+    ctx = claim(store)
+    candidate = stage(ctx, experience_args(ctx))
+    prefix = "/api/dashboard/memory"
+    path = f"{prefix}/candidates/{candidate.stem}"
+    with TestClient(create_app(store), base_url="http://127.0.0.1:8000") as client:
+        assert client.get(f"{path}/preview").status_code == 409
+        finish_turn(ctx, {"reply": "暂存完成"})
+        assert client.get(prefix).json()["candidates"][0]["settled"]
+        preview = client.get(f"{path}/preview").json()
+        assert preview["action"] == "add"
+        assert preview["before"] is None
+        assert isinstance(preview["after"]["observed"], str)  # 浏览器回传纳秒证据时不能损失精度。
+        assert not (store.memory_dir / "MEMORY.md").exists()
+        assert client.post(f"{path}/publish", json=preview, headers={"Origin": "https://example.org"}).status_code == 403
+        assert client.post(f"{path}/publish", json=preview | {"revision": "stale"}).status_code == 409
+        for _ in range(2):
+            assert client.post(f"{path}/publish", json=preview).json()["status"] == "published"
+        overview = client.get(prefix).json()
+        assert overview["entries"] == [preview["after"] | {"observed": int(preview["after"]["observed"])}]
+        assert not overview["candidates"]
+        assert not candidate.exists()
+        assert (store.memory_dir / "manual" / candidate.stem / candidate.name).is_file()
+
+        # 真实调度会结算空候选运行。二次点击返回同一个已入队轮次。
+        active = client.post(f"{prefix}/dream", json={}).json()
+        assert client.post(f"{prefix}/dream", json={}).json() == active
+        assert run_worker(store, dream.run_turn, queue="dream", once=True)
+        result = client.get(prefix).json()
+        assert result["active"] is None
+        assert result["last"]["turn"] == active["turn"]
+        assert result["last"]["completed_ms"] > 0
 
 
 def test_worker_stages_then_dream_publishes_for_another_chats_task(tmp_path, monkeypatch, configured_embedding):
@@ -366,7 +405,7 @@ def test_new_database_can_correct_a_published_entry_while_old_dream_recovers(tmp
     for index in range(8):
         submit(first, f"padding-{index}", "普通请求")
     monkeypatch.setattr(llm, "request", approve)
-    original_write = dream.atomic_write
+    original_write = memory.atomic_write
 
     def crash_after_replace(path, content):
         original_write(path, content)
@@ -382,10 +421,10 @@ def test_new_database_can_correct_a_published_entry_while_old_dream_recovers(tmp
         if store is first:
             # 模拟操作系统完成替换、第一份数据库尚未记下发布状态。第二份数据库随后能独立发布。
             interrupted = claim(first, "dream")
-            monkeypatch.setattr(dream, "atomic_write", crash_after_replace)
+            monkeypatch.setattr(memory, "atomic_write", crash_after_replace)
             with pytest.raises(PowerLoss):
                 dream.run_turn(interrupted)
-            monkeypatch.setattr(dream, "atomic_write", original_write)
+            monkeypatch.setattr(memory, "atomic_write", original_write)
         else:
             assert run_worker(store, dream.run_turn, queue="dream", once=True)
     _, entries = memory.parse_published(memory.read_published(root))
@@ -418,8 +457,8 @@ def test_feishu_dream_command_delivers_to_the_initiating_chat(tmp_path, text):
     assert run_worker(store, dream.run_turn, queue="dream", once=True)
     while gateway.deliver_one():
         pass
-    assert [item[0] for item in sent] == ["platform-message", "platform-message"]
-    assert "正在排队" in sent[0][1] and "新增 0 条" in sent[1][1]
+    assert [item[0] for item in sent] == ["platform-message"]
+    assert "新增 0 条" in sent[0][1]
 
 
 def test_recall_keeps_the_original_snapshot_after_a_new_publication(tmp_path, monkeypatch, configured_embedding):
@@ -499,7 +538,7 @@ def test_job_recipe_cannot_be_promoted_as_a_user_source_without_original_support
     text = f"请长期记住 {recipe}" if stated_by_user else "请排查项目为什么缺少样本"
     assigned = worker_task(store, "source", text)
     ctx = claim(store)
-    ctx.start_job("repair", "bash", {"command": f"cd /workspace && {recipe}; echo done", "cwd": "."}, notify=False)
+    ctx.start_job("repair", "bash", {"command": f"cd /workspace && {recipe}; echo done", "cwd": "."})
     assert run_worker(store, tools={"bash": lambda *args: {"exit_code": 0, "timed_out": False}}, once=True)
     candidate = note(assigned["trigger_id"], recipe)
     candidate["evidence"]["quote"] = text
@@ -578,7 +617,7 @@ def test_replays_files_written_before_their_database_checkpoints(tmp_path, monke
             raise PowerLoss()
 
     monkeypatch.setattr(llm, "request", model)
-    monkeypatch.setattr(dream, "atomic_write", publish_crash)
+    monkeypatch.setattr(memory, "atomic_write", publish_crash)
     with pytest.raises(PowerLoss):
         dream.run_turn(scheduled)
     image = (store.memory_dir / "MEMORY.md").read_bytes()

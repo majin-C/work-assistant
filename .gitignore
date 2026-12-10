@@ -1,6 +1,7 @@
 # 本机配置与凭证
 .env*
 !/.env.example
+.superagent-github/
 *.pem
 *.key
 *.pfx

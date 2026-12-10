@@ -10,9 +10,11 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 from PIL import Image
 
-from superagent_runtime import Store, run_worker, sandbox_tool
+from superagent_runtime import Store, chat_agent, llm, router_agent, run_worker, sandbox_tool
+from superagent_runtime.api import create_app
 from superagent_runtime.builtin_tools import Bash, Builtins, JobID, JobKill, Read, ReadImage
 from superagent_runtime.runtime import Lease, Turn, finish_turn
 from superagent_runtime.sandbox_guest import CANCEL_DIR, USER
@@ -126,6 +128,52 @@ def binding(store, sid):
         return db.execute("SELECT sandbox_id FROM workspace_sandboxes WHERE sid=?", (sid,)).fetchone()[0]
 
 
+def test_dashboard_follows_http_message_through_router_worker_and_e2b_job(tmp_path, cloud, monkeypatch):
+    """只替换模型和 SDK，实际运行消息入口、角色循环、作业和看板查询。"""
+    store = Store(tmp_path / "db", memory_dir=tmp_path / "memory")
+
+    def model(messages, **options):
+        if messages[-1]["role"] == "tool":
+            return {"role": "assistant", "content": "已完成此轮"}
+        context = json.loads(messages[1]["content"])
+        if "related_tickets" in context:
+            name, args = "orchestrator_route", {"decisions": [{"trigger_id": context["trigger_id"],
+                          "kind": "accept", "title": "检查 Workspace"}]}
+        else:
+            name, args = "bash", {"command": "printf OK", "description": "检查 Workspace"}
+        return {"role": "assistant", "content": "", "tool_calls": [{"id": "call", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+    monkeypatch.setattr(llm, "request", model)
+    with TestClient(create_app(store)) as client:
+        overview = "/api/dashboard/tasks"
+        response = client.post("/messages", json={"chat_type": "direct", "chat_id": "local", "message_id": "1",
+                                                   "sender_id": "tester", "text": "检查 Workspace"})
+        assert response.status_code == 202 and response.json()["action"] == "routing"
+        assert client.get(overview).json()["tasks"] == []
+        assert run_worker(store, router_agent.run_turn, queue="router", once=True)
+        [task] = client.get(overview).json()["tasks"]
+        assert task["state"] == "ready"
+        url, turn = f"{overview}/{task['task_id']}", task["current_turn"]
+
+        assert run_worker(store, chat_agent.run_turn, once=True)
+        steps = client.get(url, params={"turn": turn}).json()["steps"]
+        assert [(step["kind"], step["state"]) for step in steps] == [
+            ("routing", "done"), ("model", "done"), ("tool", "ready"),
+        ]
+        assert steps[2]["name"] == "bash" and steps[2]["duration_ms"] is None
+
+        assert run_worker(Store(store.path), tools=sandbox_tool.TOOLS, once=True)
+        assert run_worker(Store(store.path), chat_agent.run_turn, once=True)
+        completed = client.get(url, params={"turn": turn}).json()["steps"]
+        assert completed[2]["state"] == "done"
+        assert completed[2]["queue_ms"] >= 0 and completed[2]["duration_ms"] >= 0
+        assert [step["kind"] for step in completed] == ["routing", "model", "tool", "model"]
+        assert client.get(url).json()["turns"] == [{"turn_id": turn, "state": "done"}]
+        [sandbox] = cloud.instances.values()
+        assert sandbox.commands_run[0][1]["command"] == "printf OK"
+
+
 def test_bash_text_and_image_use_one_workspace_after_restarting_workers(tmp_path, cloud):
     store = Store(tmp_path / "db")
     box = toolbox(store)
@@ -149,8 +197,7 @@ def test_bash_text_and_image_use_one_workspace_after_restarting_workers(tmp_path
 
     # 完成原轮后，从新 Store 实例提交下一轮。远端文件仍可被原 Workspace 的两个读取工具访问。
     finish_turn(box.ctx, {"reply": "已写入"})
-    for _ in range(2):
-        assert run_worker(store, lambda ctx: {"silent": True}, once=True)
+    assert not run_worker(store, lambda ctx: {"silent": True}, once=True)
     box = toolbox(Store(store.path), sid)
     box, note = run_file_tool(store, box, "note", "read", Read(file_path="说明.txt", offset=2))
     box, image = run_file_tool(store, box, "image", "read_image", ReadImage(file_path="/workspace/figure.png"))

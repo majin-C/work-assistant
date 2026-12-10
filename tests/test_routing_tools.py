@@ -240,7 +240,7 @@ def test_background_review_preserves_start_turn_and_can_be_resolved(tmp_path):
     with store.connection() as db:
         assert db.execute("SELECT state FROM jobs WHERE id=?", (ids[0],)).fetchone()[0] == "done"
         assert json.loads(db.execute("SELECT result FROM jobs WHERE id=?", (ids[0],)).fetchone()[0])["stdout"] == "已核对"
-        assert db.execute("SELECT count(*) FROM turns WHERE sid=?", (sid,)).fetchone()[0] == 3
+        assert db.execute("SELECT count(*) FROM turns WHERE sid=?", (sid,)).fetchone()[0] == 1
     with pytest.raises(ValueError):
         store.resolve(claimed["turn"], "background", {})
 
@@ -256,9 +256,9 @@ def test_retry_cannot_bypass_uncertain_background_result_or_stopped_task(tmp_pat
 
     assert run_worker(store, launch, once=True)
     with store.transaction() as db:
-        # 模拟旧后台调用已进入核对、而较新的模型通知轮次明确失败，覆盖跨轮次状态组合。
+        # 模拟旧后台调用仍待核对、较新的任务轮次已明确失败，覆盖跨轮次状态组合。
         db.execute("UPDATE jobs SET state='review'")
-        failed = store.new_turn(db, target, {"message": {"text": "通知处理失败"}})
+        failed = store.new_turn(db, target, {"message": {"text": "后续任务失败"}})
         db.execute("UPDATE turns SET state='failed' WHERE id=?", (failed,))
     router.accept(message("retry", "请重试上一个任务"))
     ctx = Turn(Lease(store, "turns", store.claim("turns", 20, queue="router"), 20))
@@ -274,24 +274,19 @@ def test_retry_cannot_bypass_uncertain_background_result_or_stopped_task(tmp_pat
         assert db.execute("SELECT count(*) FROM turns WHERE sid=?", (target,)).fetchone()[0] == 2
 
 
-def test_router_consumes_already_observed_job_notification_silently(tmp_path, monkeypatch):
+def test_router_reads_background_job_without_a_notification_turn(tmp_path):
     store = Store(tmp_path / "db")
     received = Router(store).accept(message("check", "检查路由依赖"))
     ctx = Turn(Lease(store, "turns", store.claim("turns", 20, queue="router"), 20))
     job_id = ctx.start_job("check", "check", {})["job_id"]
     assert run_worker(store, tools={"check": lambda job, args: {"stdout": "ok"}}, once=True)
-    # 完成通知已经入队，主会话原轮次在结束前又读到了结果，应将通知视为已消费。
+    # 原轮读取作业结果，不追加路由轮次。
     box = Toolbox(ctx, "router")
     assert box.execute("output", "job_output", json.dumps({"job_id": job_id}))["state"] == "done"
     with store.transaction() as db:
         db.execute("UPDATE messages SET routing_state='ignored' WHERE id=?", (received["trigger_id"],))
-    finish_turn(ctx, {"silent": True, "observed_jobs": sorted(box.builtins.completed_jobs)})
-
-    def unexpected(*args, **kwargs):
-        raise AssertionError("已汇报结果的完成通知不应重复调用模型")
-
-    monkeypatch.setattr(llm, "request", unexpected)
-    assert run_worker(store, router_agent.run_turn, queue="router", once=True)
+    finish_turn(ctx, {"silent": True})
+    assert not run_worker(store, router_agent.run_turn, queue="router", once=True)
     with store.connection() as db:
         row = db.execute("SELECT state,output FROM turns ORDER BY id DESC LIMIT 1").fetchone()
         assert row["state"] == "done" and json.loads(row["output"]) == {"silent": True}

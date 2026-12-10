@@ -1,7 +1,6 @@
 """按任务队列执行 Dream，验证候选并发布项目共享的 MEMORY.md。"""
 
 import logging
-import re
 import time
 from datetime import datetime, time as wall_time
 from typing import Literal
@@ -15,10 +14,13 @@ from .dream_ranking import collect_light, freeze_queries, query_hits, rank_candi
 from .memory import (
     Candidate,
     Entry,
+    MAX_PUBLISHED_CHARS,
     MemoryModel,
     atomic_write,
     evidence_for,
+    existing_memory_key,
     inactive_note,
+    manually_published,
     marker,
     memory_key,
     parse_published,
@@ -27,6 +29,8 @@ from .memory import (
     read_marker,
     read_published,
     read_text,
+    replace_published,
+    revise_entry,
 )
 from .runtime import run_worker
 from .store import pack
@@ -103,6 +107,8 @@ def settled(db, candidate):
 def collect(ctx, db, directory):
     """一次认领固定待处理清单，运行中新写入的文件留给下一条 Dream。"""
     root = ctx.store.memory_dir
+    before_text = read_published(root)
+    publication_id, _ = parse_published(before_text)
     candidates = []
     branches = {}
     for path in sorted((root / "candidates").glob("*.md")):
@@ -111,7 +117,7 @@ def collect(ctx, db, directory):
         except (ValueError, OSError):
             LOGGER.warning("跳过无效的记忆候选文件 %s", path.name)
             continue
-        if settled(db, candidate):
+        if not manually_published(root, publication_id, candidate.id) and settled(db, candidate):
             candidates.append(path.relative_to(root).as_posix())
             if candidate.task not in branches:
                 # 和候选清单在同一事务固定分支点。重领 Dream 时，新结算的用户更正留给下一次整理。
@@ -123,7 +129,7 @@ def collect(ctx, db, directory):
         return {"candidates": []}
     before = directory / "before.md"
     if not before.is_file():
-        atomic_write(before, read_published(root))
+        atomic_write(before, before_text)
     return {"before": before.relative_to(root).as_posix(), "candidates": candidates, "branches": branches,
             "signals": freeze_queries(db), "now_ns": time.time_ns()}
 
@@ -254,18 +260,11 @@ def prepare(ctx, manifest, plan_path, light, rem):
                              "reason": reason})
             continue
         # 同一事项按原证据时间串行审核；第二次复核必须看到第一次决定后的准确目标及版本。
-        key = memory_key(candidate.note)
+        key = existing_memory_key(candidate.note, current)
         if inactive_note(candidate.note, item["proof"].get("quote", "")):
             outcomes.append({"candidate_id": candidate.id, "action": "hold",
                              "reason": "原始证据明确要求暂不采纳，或候选只适用于历史追溯"})
             continue
-        if key not in current and candidate.note.kind != "experience":
-            # 有时 Worker 为同一事项选择不同的用户来源类型。先用同一实体和属性
-            # 找回目标交给 Dream 核对，正式条目仍沿用已有类型、ID 和版本序列。
-            alternate = "team_convention" if key[0] == "project_fact" else "project_fact"
-            existing_key = (alternate, *key[1:])
-            if existing_key in current:
-                key = existing_key
         old = current.get(key)
         item["existing"] = old.model_dump(exclude={"evidence"}) if old else None
         try:
@@ -287,24 +286,10 @@ def prepare(ctx, manifest, plan_path, light, rem):
             outcomes.append({"candidate_id": candidate.id, "action": "stale", "reason": "已有较新或同时的来源证据"})
         else:
             # 语义等价由读完分支的模型判定。合并只补证据与检索词，保留已发布的正文和适用条件。
-            provenance = {"task_id": candidate.task, **evidence}
-            if action == "merge":
-                refs = list(old.evidence)
-                if provenance not in refs:
-                    refs.append(provenance)
-                words = list(dict.fromkeys(old.keywords + candidate.note.keywords))[:8]
-                revised = old.model_copy(update={"evidence": refs, "keywords": words, "observed": max(old.observed, observed)})
-                if revised != old:
-                    revised.version += 1
-            else:
-                note = candidate.note.model_dump(exclude={"evidence"})
-                if old:
-                    note["kind"] = old.kind
-                revised = Entry(**note, id=old.id if old else candidate.id,
-                                version=old.version + 1 if old else 1, observed=observed, evidence=[provenance])
+            revised = revise_entry(candidate, old, action, observed, evidence)
             # 预算计算包含实际要发布的证据注释。超限只暂缓当前候选，不裁剪历史条目。
             proposed = {**current, key: revised}
-            if len(published_text(proposed.values(), ctx.session_id)) > 10_000:
+            if len(published_text(proposed.values(), ctx.session_id)) > MAX_PUBLISHED_CHARS:
                 outcomes.append({"candidate_id": candidate.id, "action": "hold", "reason": "正式记忆超过 10,000 字符预算"})
                 continue
             current = proposed
@@ -355,12 +340,7 @@ def publish_locked(ctx, db, manifest, plan_path, directory):
             content = published_text(by_key.values(), ctx.session_id)
             if read_published(root) != before:
                 raise ValueError("MEMORY.md 在发布前被修改，候选保留到下一次 Dream")
-            # 在覆盖上一版的唯一发布标记前留下收据。另一运行库中崩溃的 Dream 仍可补齐结算。
-            if published_id and re.fullmatch(r"[0-9a-f]{32}", published_id):
-                previous = directory.parent / published_id
-                if (previous / "plan.md").is_file():
-                    atomic_write(previous / "published.md", f"# 已发布\n{published_id}\n")
-            atomic_write(root / "MEMORY.md", content)
+            replace_published(root, published_id, content)
     if plan["applied"]:
         archive = directory / "candidates"
         archive.mkdir(exist_ok=True)

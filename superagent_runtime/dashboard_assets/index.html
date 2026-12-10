@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>SuperAgent · 运行看板</title>
+  <link rel="stylesheet" href="/dashboard/assets/dashboard.css">
+  <script type="module" src="/dashboard/assets/dashboard.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/dashboard">
+      <span class="brand-mark" aria-hidden="true">S</span>
+      <span><strong>SuperAgent</strong><small>本机工作台</small></span>
+    </a>
+    <nav aria-label="工作台导航">
+      <div class="nav-group">
+        <p>运行看板</p>
+        <a data-nav="tasks" href="/dashboard"><span class="nav-icon board-icon" aria-hidden="true"></span>任务状态</a>
+        <a data-nav="execution" href="/dashboard?view=execution"><span class="nav-icon flow-icon" aria-hidden="true"></span>执行环节</a>
+      </div>
+      <div class="nav-group">
+        <p>知识库</p>
+        <a data-nav="memory" href="/dashboard?view=memory"><span class="nav-icon memory-icon" aria-hidden="true"></span>Memory</a>
+      </div>
+    </nav>
+    <div class="sidebar-footer">
+      <span id="connection" class="connection" role="status">正在连接</span>
+      <details id="github-settings" class="github-account">
+        <summary id="github-settings-trigger" class="github-trigger" aria-controls="github-settings-panel">
+          <span class="github-avatar">
+            <img src="/dashboard/assets/github-mark.svg" width="20" height="20" alt="GitHub">
+          </span>
+          <strong id="github-account-name" class="github-account-name">未登录</strong>
+          <span class="github-chevron" aria-hidden="true"></span>
+        </summary>
+        <section id="github-settings-panel" class="github-settings-panel" aria-label="账号设置">
+          <button id="model-settings-open" class="github-menu-row" type="button" aria-haspopup="dialog">模型配置</button>
+          <button id="github-login" class="github-menu-row" type="button" hidden>登录 GitHub</button>
+          <button id="github-logout" class="github-menu-row menu-logout" type="button" hidden>退出登录</button>
+          <p id="github-status" class="github-settings-status" role="status">正在查询账号…</p>
+          <div id="github-device" class="github-device" hidden>
+            <p>在 GitHub 官网登录，并输入下方一次性授权码。</p>
+            <div class="github-code-row">
+              <code id="github-code"></code>
+              <button id="github-copy" type="button" aria-label="复制授权码">复制</button>
+            </div>
+            <p id="github-copy-status" class="github-copy-status" role="status"></p>
+            <a id="github-authorize" class="github-authorize primary" target="_blank" rel="noopener noreferrer">
+              打开 GitHub 授权 <span aria-hidden="true">↗</span>
+            </a>
+          </div>
+        </section>
+      </details>
+    </div>
+  </aside>
+  <main class="workspace">
+    <header class="page-header">
+      <div class="heading">
+        <a id="back" class="back" hidden>← 返回任务状态</a>
+        <h1 id="page-title">任务状态</h1>
+        <p id="page-subtitle"></p>
+        <div id="task-meta" class="meta" hidden></div>
+      </div>
+      <nav id="sessions" class="session-links" aria-label="Session 数量"></nav>
+    </header>
+    <!-- 轮询只更新数据区域。筛选和发布确认保留当前焦点。 -->
+    <div id="toolbar" class="toolbar"></div>
+    <div id="notice" class="notice" role="status" hidden></div>
+    <section id="view" aria-label="运行记录"><p class="empty">正在读取运行记录…</p></section>
+    <nav id="pagination" class="pagination" aria-label="结果分页" hidden></nav>
+    <noscript>请启用 JavaScript 以查看运行记录。</noscript>
+  </main>
+  <dialog id="model-dialog" class="model-dialog" aria-labelledby="model-dialog-title">
+    <header class="model-dialog-header">
+      <h2 id="model-dialog-title">模型配置</h2>
+      <form method="dialog"><button class="model-dialog-close" type="submit" aria-label="关闭模型配置">×</button></form>
+    </header>
+    <form id="model-form">
+      <div class="model-dialog-body">
+        <h3>主模型</h3>
+        <p>Router、Worker 和摘要使用这套配置。保存到 .env 后，重启服务生效。</p>
+        <fieldset id="model-fields" disabled>
+          <label for="model-name">模型名称</label>
+          <input id="model-name" type="text" required maxlength="200" spellcheck="false" autocomplete="off">
+          <label for="model-url">API 地址</label>
+          <input id="model-url" type="url" required maxlength="2048" spellcheck="false" autocomplete="off">
+          <label for="model-key">API Key</label>
+          <input id="model-key" type="password" maxlength="4096" autocomplete="new-password" aria-describedby="model-key-status">
+          <p id="model-key-status"></p>
+        </fieldset>
+      </div>
+      <footer class="model-dialog-footer">
+        <p id="model-config-status" role="status"></p>
+        <button id="model-save" class="primary" type="submit" disabled>保存配置</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="publish-dialog" aria-labelledby="publish-title">
+    <div class="dialog-inner">
+      <h2 id="publish-title">预览记忆变更</h2>
+      <div id="publish-preview"></div>
+      <p id="publish-status" role="status" hidden></p>
+      <div class="dialog-actions">
+        <form method="dialog"><button id="cancel-publish">取消</button></form>
+        <button id="confirm-publish" class="primary" type="button" disabled>确认发布</button>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

@@ -111,7 +111,6 @@ class Builtins:
     def __init__(self, ctx):
         self.ctx = ctx
         self.directory = session_directory(ctx.store.path, ctx.session_id)
-        self.completed_jobs = set()
 
     def job(self, job_id):
         with self.ctx.store.connection() as db:
@@ -128,8 +127,6 @@ class Builtins:
                 value["cancel_requested"] = True
         if row["progress"]:
             value["progress"] = json.loads(row["progress"])
-        if row["state"] in ("done", "failed"):
-            self.completed_jobs.add(job_id)
         return value
 
     def execute(self, key, name, args):
@@ -137,21 +134,14 @@ class Builtins:
             parameters = {"command": args.command, "description": args.description,
                           "cwd": workspace_path(args.workdir if args.workdir is not None else "."),
                           "timeout_ms": args.timeoutMs}
-            started = self.ctx.start_job(key, "bash", parameters, replay="never", notify=args.run_in_background)
             if args.run_in_background:
+                started = self.ctx.start_job(key, "bash", parameters, replay="never")
                 return self.job(started["job_id"])
-            # 前台只等待五秒，长命令交还 Job ID，由工具进程继续执行并通知原 Session。
-            deadline = time.monotonic() + 5
-            while True:
-                value = self.job(started["job_id"])
-                if value["state"] in ("done", "failed", "review") or time.monotonic() >= deadline:
-                    break
-                time.sleep(0.1)
-            if value["state"] not in ("done", "failed", "review"):
-                with self.ctx.lease.write() as db:
-                    db.execute("UPDATE jobs SET notify=1 WHERE id=? AND notify=0", (started["job_id"],))
-                    self.ctx.store.notify_job(db, started["job_id"])
-            return value
+            # 普通 Bash 和 read 一样挂起原轮，由工具进程结算后继续。仍返回 Job ID 供证据引用。
+            self.ctx.run_job(key, "bash", parameters, replay="never")
+            with self.ctx.store.connection() as db:
+                job = db.execute("SELECT id FROM jobs WHERE turn=? AND key=?", (self.ctx.id, key)).fetchone()
+            return self.job(job["id"])
         if name == "job_output":
             deadline = time.monotonic() + (args.timeout_ms / 1000 if args.wait else 0)
             while True:
@@ -170,10 +160,12 @@ class Builtins:
                 return current
             with self.ctx.lease.write() as db:
                 reason = args.reason or "已取消"
-                changed = db.execute("UPDATE jobs SET state='failed',epoch=epoch+1,error=? WHERE id=? AND state='ready' AND background=1",
-                                     (reason, args.job_id)).rowcount
+                changed = db.execute("""UPDATE jobs SET state='failed',epoch=epoch+1,error=?
+                                        WHERE id=? AND state='ready' AND background=1 RETURNING epoch""",
+                                     (reason, args.job_id)).fetchone()
                 if changed:
-                    self.ctx.store.notify_job(db, args.job_id)
+                    # 尚未认领的作业终止在排队阶段，沿用排队时的代次。
+                    self.ctx.store.observe_job(db, args.job_id, "stopped", attempt=changed["epoch"] - 1)
                 # 运行中的 Bash 继续占队首，由工具进程确认远端子进程停止后再结算。
                 db.execute("UPDATE jobs SET error=? WHERE id=? AND name='bash' AND state='running' AND error IS NULL",
                            (reason, args.job_id))
@@ -197,7 +189,7 @@ TOOLS = {
     "read": (Read, "读取当前 E2B Workspace 中的 UTF-8 文件，按行分页，返回行号。"),
     "read_image": (ReadImage, "读取当前 E2B Workspace 中的图片，返回尺寸与模型可见图片。"),
     "read_archive": (Read, "按系统提供的归档相对路径分页读取当前 Session 的对话或工具原文。"),
-    "bash": (Bash, "在 E2B Linux 沙箱执行 bash，同一 Session 的命令按序提交，前台最多等待五秒。"),
+    "bash": (Bash, "在 E2B Linux 沙箱执行 bash，同一 Session 的命令按序提交。默认在本轮等待结果。"),
     "job_list": (Empty, "列出当前 Session 的前台与后台工具作业。"),
     "job_output": (JobOutput, "读取本 Session 的 Job 输出、状态与错误，可等待至多五秒。"),
     "job_kill": (JobKill, "取消当前 Session 的 Bash Job。运行中的 Job 停止后结算，工作区文件保留。"),

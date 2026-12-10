@@ -42,6 +42,27 @@ class FeishuAPI:
             raise RuntimeError(f"飞书回复失败，错误码 {response.code}")
         return response.data.message_id
 
+    def conversation_name(self, chat_type, chat_id, sender_id):
+        """群聊读取群名，私聊只查询发件人的姓名字段。"""
+        if chat_type == "group":
+            from lark_oapi.api.im.v1 import GetChatRequest
+
+            response = self.client.im.v1.chat.get(GetChatRequest.builder().chat_id(chat_id).build())
+            if response.success():
+                return response.data.name if response.data else None
+        else:
+            from lark_oapi.api.contact.v3 import BasicBatchUserRequest, BasicBatchUserRequestBody
+
+            body = BasicBatchUserRequestBody.builder().user_ids([sender_id]).build()
+            request = BasicBatchUserRequest.builder().user_id_type("open_id").request_body(body).build()
+            response = self.client.contact.v3.user.basic_batch(request)
+            if response.success():
+                users = response.data.users if response.data else None
+                return next((user.name for user in users or [] if user.user_id == sender_id), None)
+
+        logger.warning("飞书会话名称暂未读到，错误码 %s", response.code)
+        return None
+
 
 class FeishuGateway:
     """接收、路由和回复都推进 messages 中的原记录，各阶段保持独立事务。"""
@@ -49,6 +70,7 @@ class FeishuGateway:
     def __init__(self, store, api):
         self.store, self.api = store, api
         self.router = Router(store)
+        self._name_refresh_due = {}
 
     def receive(self, event):
         """SDK 回调只接住原始事件，平台重投由消息身份的唯一约束去重。"""
@@ -148,6 +170,7 @@ class FeishuGateway:
         """出站消息同时是投递队列。确认后补齐平台消息 ID，原文立即可供后续引用。"""
         with self.store.transaction() as db:
             # raw 标明真实平台接入。HTTP 里复用同名消息 ID 的记录不会因此被发送到飞书。
+            # 显式后台作业可能比模型轮次活得更久，发送最终结果前等已启动的作业结算。
             event = db.execute("""
                 SELECT e.id AS event_id,e.kind,e.body,m.id AS origin_id FROM events e
                 JOIN turns t ON t.id=json_extract(e.body,'$.turn_id')
@@ -156,6 +179,7 @@ class FeishuGateway:
                   AND e.kind IN ('task.succeeded','task.failed')
                   AND m.task_sid=t.sid AND m.task_sid=json_extract(e.body,'$.task_id')
                   AND coalesce(json_extract(e.body,'$.result.silent'),0)=0
+                  AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.turn=t.id AND j.state IN ('ready','running'))
                   AND NOT EXISTS(SELECT 1 FROM messages d WHERE d.event_id=e.id)
                 UNION ALL
                 SELECT e.id,e.kind,e.body,m.id FROM events e JOIN messages m
@@ -231,6 +255,49 @@ class FeishuGateway:
             if not routed and not delivered:
                 stopping.wait(0.2)
 
+    def refresh_names_once(self, stopping):
+        """读取有看板任务的真实飞书会话，包括接入名称查询前已存在的会话。"""
+        with self.store.connection() as db:
+            conversations = db.execute(
+                """SELECT s.id,s.chat_type,s.chat_id,json_extract(m.payload,'$.sender_id') AS sender_id
+                   FROM sessions s JOIN messages m ON m.seq=(
+                       SELECT seq FROM messages WHERE sid=s.id AND source='feishu'
+                       AND direction='in' AND state='done' AND raw IS NOT NULL ORDER BY seq DESC LIMIT 1
+                   )
+                   WHERE s.role='router' AND EXISTS (
+                       SELECT 1 FROM sessions t WHERE t.parent=s.id AND t.role IN ('worker','dream')
+                   ) ORDER BY m.seq DESC""",
+            ).fetchall()
+
+        for conversation in conversations:
+            if stopping.is_set():
+                return
+            session_id = conversation["id"]
+            if time.monotonic() < self._name_refresh_due.get(session_id, 0):
+                continue
+            # 远程名称查询不持有 SQLite 事务，也不在消息的收件、路由或回复线程上执行。
+            self._name_refresh_due[session_id] = time.monotonic() + 60
+            try:
+                name = self.api.conversation_name(conversation["chat_type"], conversation["chat_id"],
+                                                  conversation["sender_id"])
+                if isinstance(name, str) and (name := name.strip()):
+                    with self.store.transaction() as db:
+                        db.execute("UPDATE sessions SET title=? WHERE id=? AND title IS NOT ?",
+                                   (name, session_id, name))
+                    self._name_refresh_due[session_id] = time.monotonic() + 300
+            except Exception as exc:
+                logger.warning("飞书会话名称刷新暂时失败，%s", type(exc).__name__)
+            # 姓名查询接口每秒最多五次，积压会话在单个后台线程中分散发出。
+            stopping.wait(0.2)
+
+    def refresh_names(self, stopping):
+        while not stopping.is_set():
+            try:
+                self.refresh_names_once(stopping)
+            except Exception as exc:
+                logger.warning("飞书会话名称刷新暂时失败，%s", type(exc).__name__)
+            stopping.wait(5)
+
 
 def run_feishu(store, app_id, app_secret):
     import lark_oapi as lark
@@ -244,7 +311,9 @@ def run_feishu(store, app_id, app_secret):
     handler = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(receive).build()
     stopping = threading.Event()
     processor = threading.Thread(target=gateway.process, args=(stopping,), daemon=True)
+    names = threading.Thread(target=gateway.refresh_names, args=(stopping,), daemon=True)
     processor.start()
+    names.start()
     try:
         # 使用官方 SDK 的重连及事件应答。主线程保持长连接，独立线程处理持久化队列。
         logger.info("飞书接入正在启动，消息会保存到 %s", store.path)
@@ -252,3 +321,4 @@ def run_feishu(store, app_id, app_secret):
     finally:
         stopping.set()
         processor.join(timeout=15)
+        names.join(timeout=15)

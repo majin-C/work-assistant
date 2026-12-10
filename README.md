@@ -44,6 +44,14 @@ if (-not (Test-Path -LiteralPath '.env')) {
 
 关停后用同一数据库路径重启，运行库会根据已登记的任务状态恢复。Router API 默认监听 `127.0.0.1:8000`。
 
+### 本机运行看板
+
+启动后打开 [运行看板](http://127.0.0.1:8000/dashboard)。「任务状态」按待开始、进行中、已结束展示任务。点击任务可查看每轮的 Router 分派、模型调用和工具耗时。「执行环节」展示 Router、Worker 和工具作业的实际队列。顶部的 Session 计数可打开各角色的队首、待处理轮次和关联任务。
+
+「Memory」展示正式记忆、候选和最近一次 Dream。可提交 Dream，也可预览候选将带来的变更并确认直接发布。使用单独的 API 进程时，Dream 会留在队列，直到 Dream 进程认领。
+
+已有数据库也可单独通过 `.\.venv\Scripts\superagent.exe api --db .\chat.sqlite3` 查看。若使用自定义端口，将看板地址中的 `8000` 改为启动时指定的端口。
+
 在另一个 PowerShell 窗口模拟群聊。第一条只入库，第二条触发任务并统计三个非空行。
 
 ```powershell
@@ -63,7 +71,7 @@ curl.exe -N "$api/conversations/group/demo/events"
 
 群聊触发时固定最近 10 条同群消息。`segments` 可传 1 至 16 个字符串，每个最多 16,384 字符。`analyze_text` 在本机逐段统计，并保存已完成的分段进度。
 
-会话身份、角色、任务说明、备注和群聊订阅保存在 `sessions`。工具执行结果和后台通知状态保存在 `jobs`。Pi 的模型上下文保存在 `agent_contexts`。`workspace_sandboxes` 保存 Session 对应的 E2B 沙箱 ID 与初始化状态。完整字段与数据流见 [数据库结构](docs/architecture.md#持久状态)。
+会话身份、角色、任务说明、备注和群聊订阅保存在 `sessions`。工具执行状态与结果保存在 `jobs`。Pi 的模型上下文保存在 `agent_contexts`。`workspace_sandboxes` 保存 Session 对应的 E2B 沙箱 ID 与初始化状态。完整字段与数据流见 [数据库结构](docs/architecture.md#持久状态)。
 
 ### 跨任务长期记忆
 
@@ -103,7 +111,7 @@ Router 和 Worker 的模型与工具循环由本地 Python Pi 的 `run_agent_loo
 
 HTTP 请求可以携带 `meta`，例如 `"meta": {"parentId": "msg_100"}`。Router 和 Worker 收到的 `replies_to` 含原消息摘要和 `trigger/<id>/parent` 读取地址。原文超过最近 10 条历史时仍能按 ID 读取。同样支持 `/root` 和 `/thread`，读取范围限定为当前聊天和消息来源。平台消息尚未收录时返回 unavailable。飞书接入保存原生引用 ID，并在答复发送成功后保存机器人消息，供后续引用。
 
-每个 Session 在首次调用 `bash`、`read` 或 `read_image` 时创建一个 E2B Workspace。业务文件只保存在其 `/workspace` 中。工具进程按 SQLite 中的沙箱 ID 重连，E2B 到期自动暂停并保留文件。命令以非 root 身份运行，关闭互联网出站和公网入站，使用 E2B `base` 模板。命令最长 300 秒，前台最多等待 5 秒，之后可用 Job ID 查询。后台完成通知进入原 Session。 [工具说明](docs/tool-contracts.md) · [E2B 基础模板](https://docs.e2b.dev/template/quickstart)
+每个 Session 在首次调用 `bash`、`read` 或 `read_image` 时创建一个 E2B Workspace。业务文件只保存在其 `/workspace` 中。工具进程按 SQLite 中的沙箱 ID 重连，E2B 到期自动暂停并保留文件。命令以非 root 身份运行，关闭互联网出站和公网入站，使用 E2B `base` 模板。命令最长 300 秒。默认 Bash 在原轮次等待结果，显式后台作业可用 Job ID 查询。 [工具说明](docs/tool-contracts.md) · [E2B 基础模板](https://docs.e2b.dev/template/quickstart)
 
 同一 Workspace 的远端操作按入队顺序执行。取消 Bash 只停止当前作业进程，已写入的文件保留。Bash 结果未知时进入 `review`，后续远端操作等待核对。本机 `workspaces/<session_id>` 目录供系统归档对话和工具原文，使用 `read_archive` 查看。固定文本统计 `analyze_text` 在本机运行。
 
@@ -130,15 +138,32 @@ curl.exe -N -H "Last-Event-ID: $($snapshot.event_cursor)" "$api/conversations/gr
 
 看到日志中的 `connected to` 后，在飞书后台「事件与回调 → 事件配置」选择「使用长连接接收事件」，订阅 `im.message.receive_v1`，创建并发布版本，将机器人加入测试群。保持同一个数据库路径，结束单独连接后统一启动全部进程。
 
+看板使用飞书会话名称。私聊姓名需要「获取用户的基本信息」权限 `contact:user.basic_profile:readonly`，群名需要「查看群信息」权限 `im:chat:read`。在飞书开放平台为应用开通对应权限并发布版本后，网关会刷新已有会话的名称。名称暂不可读时，页面显示「飞书私聊」或「飞书群聊」。
+
 ```powershell
 .\.venv\Scripts\superagent.exe demo --db .\chat.sqlite3 --feishu
 ```
 
 飞书接入与 API、Router 主会话、两个 Agent Worker、两个工具进程一起受启动器监督，共七个角色槽位。普通群文本保存为上下文，@ 本机器人和私聊进入路由。引用原请求或机器人的答复，可以给原任务补充要求。主会话答复与任务结果均回复原消息。当前飞书接入处理文本消息。
 
-普通跟进排到目标任务 Session 的队尾。要给正在执行或等待工具的轮次补充要求，可以引用该任务的消息后发送 `@机器人 /立即 补充内容`，也支持 `/立即 @机器人 补充内容`。插话只进入该任务的当前轮，在下一次模型调用前处理。机器人会回复原消息，说明已新建任务、已排队、已送入当前轮或未插入。若错过当前轮的最后一个模型边界，机器人会告知这条插话未执行。
+普通跟进排到目标任务 Session 的队尾。要给正在执行或等待工具的轮次补充要求，可以引用该任务的消息后发送 `@机器人 /立即 补充内容`，也支持 `/立即 @机器人 补充内容`。插话只进入该任务的当前轮，在下一次模型调用前处理。排队、进度和工具状态可在看板查看。飞书在任务轮次结算后回复最终结果。若错过当前轮的最后一个模型边界，机器人会告知这条插话未执行。
 
 回调在保存消息后立即返回，独立线程提交规则路由，主会话再异步研判。飞书引用关联随最终路由更新；引用尚待研判的请求会等待其目标确定。结果投递使用持久化发送记录和稳定的飞书 `uuid`。服务端已经发送而本地尚未确认时，恢复会使用同一 `uuid` 重试，实际去重时效由飞书接口决定。SQLite 保留发送状态、重试时间以及返回的消息 ID。
+
+### 从飞书改 GitHub 仓库
+
+Windows 宿主需要 Git 和 GitHub CLI。在本机运行看板左下角点击「登录 GitHub」，使用页面显示的一次性授权码到 GitHub 官网登录并授权。后台用 GitHub 返回的身份绑定账号，看板显示已登录的用户名。 [GitHub CLI 登录](https://cli.github.com/manual/gh_auth_login)
+
+默认登录配置保存在数据库旁的 `.superagent-github/<数据库文件名>/`。该数据库会绑定首次核实的账号，重新授权时使用同一个账号。也可以用 `SUPERAGENT_GH_CONFIG_DIR` 指定专用配置目录绝对路径，或用 `SUPERAGENT_GH_LOGIN` 预先限定账号。CLI 不在 PATH 时填写 `SUPERAGENT_GH_EXECUTABLE` 的绝对路径。
+
+飞书改码还需配置 `SUPERAGENT_GITHUB_BINDINGS`。每个受信任的飞书群对应一个 `owner/repo` 和一条管理员选定的验收命令，登录账号须有该仓库的写入和 Draft PR 权限。
+
+<!-- 示例配置的验收命令使用 Python 标准库，可在禁网沙箱执行。 -->
+```dotenv
+SUPERAGENT_GITHUB_BINDINGS='{"oc_test_group":{"repository":"team/demo","verify_command":"python3 -m unittest discover -s tests"}}'
+```
+
+启动 `superagent demo --db .\chat.sqlite3 --feishu` 后，在绑定群里 @ 机器人明确要求修改仓库。宿主读取默认分支的固定提交，Worker 在 E2B 中改码。验收通过后宿主创建任务分支和 Draft PR，机器人将链接和实际测试结果回复原消息。看板中的 `github_prepare`、`github_verify`、`github_publish` 分别显示源码准备、验收和发布状态。GitHub 凭证保留在宿主，目标仓库源码在禁网 E2B 里执行，合并由维护者操作。
 
 ## 本地运行库示例
 

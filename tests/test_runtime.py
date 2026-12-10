@@ -31,8 +31,8 @@ def test_worker_rejects_invalid_clock_before_claim(tmp_path, name, value):
 
 @pytest.mark.parametrize("prompt", ["普通字符串", [1, "二"], None, False, 42, {"request": "existing layout"}])
 @pytest.mark.parametrize("outcome", ["done", "failed", "review"])
-def test_background_job_notifies_once_for_all_json_prompts(tmp_path, prompt, outcome):
-    """通用插件可使用任意 JSON 输入，发起轮退出后由另一个 Worker 交付一次通知。"""
+def test_background_job_settles_without_queuing_a_turn(tmp_path, prompt, outcome):
+    """后台结果按 Job 保存，任意原始输入都只执行发起轮。"""
     from superagent_runtime.runtime import ReviewJob
 
     store = Store(tmp_path / "db")
@@ -51,11 +51,9 @@ def test_background_job_notifies_once_for_all_json_prompts(tmp_path, prompt, out
     assert run_worker(reopened, tools={"example": perform}, once=True)
     assert not run_worker(reopened, tools={"example": perform}, once=True)
     with reopened.connection() as db:
-        job = db.execute("SELECT id,state,notify FROM jobs WHERE turn=?", (turn,)).fetchone()
-        assert (job["state"], job["notify"]) == (outcome, 2)
-        [notice] = db.execute("SELECT prompt FROM turns WHERE sid=? AND id>?", (sid, turn)).fetchall()
-        context = prompt if isinstance(prompt, dict) else {"prompt": prompt}
-        assert json.loads(notice[0]) == {**context, "job_notification": {"job_id": job["id"], "state": outcome}}
+        assert db.execute("SELECT state FROM jobs WHERE turn=?", (turn,)).fetchone()[0] == outcome
+        [origin] = db.execute("SELECT id,prompt,state FROM turns WHERE sid=?", (sid,)).fetchall()
+        assert (origin["id"], json.loads(origin["prompt"]), origin["state"]) == (turn, prompt, "done")
 
 
 def test_queue_steer_replay(tmp_path):

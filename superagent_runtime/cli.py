@@ -3,6 +3,7 @@
 import argparse
 import importlib
 import os
+from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -21,9 +22,10 @@ def main():
     parser.add_argument("--env-file", default=".env", help="本地凭证文件，默认读取当前目录的 .env")
     parser.add_argument("--supervised", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    env_file = Path(args.env_file).resolve()
     if not args.supervised:
         # 父进程加载一次本地配置。子进程使用监督器按角色分发的环境变量。
-        load_dotenv(args.env_file)
+        load_dotenv(env_file)
     if args.role == "feishu" or args.feishu:
         if not all(os.environ.get(key, "").strip() for key in ("FEISHU_APP_ID", "FEISHU_APP_SECRET")):
             parser.error("请先在 .env 中设置 FEISHU_APP_ID 和 FEISHU_APP_SECRET")
@@ -39,7 +41,7 @@ def main():
         # 访问 E2B Workspace 时才需要沙箱凭证，本机归档和消息统计可以独立运行。
         if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
             parser.error("请先设置 DEEPSEEK_API_KEY")
-        supervise(demo_slots(Store(args.db).path, args.port, args.lease, feishu=args.feishu))
+        supervise(demo_slots(Store(args.db).path, args.port, args.lease, feishu=args.feishu, env_file=env_file))
         return
     store = Store(args.db)
     if args.role == "feishu":
@@ -53,7 +55,7 @@ def main():
         import uvicorn
         from .api import create_app
 
-        uvicorn.run(create_app(store), host="127.0.0.1", port=args.port)
+        uvicorn.run(create_app(store, env_file=env_file), host="127.0.0.1", port=args.port)
     elif args.role == "router-agent":
         from .router_agent import run_turn
 

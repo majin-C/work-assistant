@@ -74,7 +74,7 @@ def test_subscribed_group_context_stays_with_followers_and_stops_on_unsubscribe(
 
 
 @pytest.mark.parametrize("claimed", [False, True], ids=["queued", "running"])
-def test_cancel_is_scoped_and_notifies_after_settlement(tmp_path, claimed):
+def test_cancel_stays_in_its_session_without_queuing_another_turn(tmp_path, claimed):
     store = Store(tmp_path / "db")
     router = Router(store)
     first = open_task(store, router, "A", "后台工作 A")
@@ -97,14 +97,14 @@ def test_cancel_is_scoped_and_notifies_after_settlement(tmp_path, claimed):
         finish_job(lease, {"stdout": "取消时的结果"})
     else:
         assert repeated["state"] == "failed"
-    # 另一任务真正结算成功，取消事件应只给 A 登记一次通知，且保留原取消原因。
+    # 另一任务真正结算成功，两个后台结果留在各自 Job 上。
     assert run_worker(store, tools={"bash": lambda job_ctx, args: {"stdout": job_ctx.id}}, once=True)
     assert invoke(second, "result", "job_output", job_id=other)["result"] == {"stdout": other}
     final = invoke(first, "result", "job_output", job_id=job)
     assert final["state"] == "failed" and final["error"] == "用户取消" and final.get("result") is None
     with store.connection() as db:
-        assert db.execute("SELECT count(*) FROM turns WHERE sid=? AND json_extract(prompt,'$.job_notification.job_id')=?",
-                          (first.ctx.session_id, job)).fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM turns WHERE sid IN (?,?)",
+                          (first.ctx.session_id, second.ctx.session_id)).fetchone()[0] == 2
 
 
 def test_review_requeue_does_not_create_a_worker_until_decision(tmp_path, monkeypatch):
@@ -355,10 +355,10 @@ def test_router_notes_status_and_retry_reach_the_correct_worker(tmp_path, monkey
     fresh = claim_box(store, "worker")
     assert fresh.ctx.id == retry["turn_id"] != status.ctx.id and fresh.ctx.prompt == status.ctx.prompt
     assert "error" in invoke(main, "repeat", "orchestrator_ticket_retry", ticket_id=sid)
-    # 以 Worker 身份答复状态查询应关联这条查询，而非首轮的原请求。
-    assert invoke(fresh, "ack", "orchestrator_ack", trigger_id=source, text="收到查询")["status"] == "pending"
+    # 保存最终结果前，飞书中途不发任务确认。
+    assert "orchestrator_ack" not in fresh.names()
     replies = [e["data"] for e in store.events(main.ctx.session_id) if e["kind"] == "message.reply"]
-    assert [(item["message_id"], item["text"]) for item in replies] == [("status", "收到查询")]
+    assert not replies
 
 
 @pytest.mark.parametrize(("name", "args"), [

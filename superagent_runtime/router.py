@@ -4,6 +4,7 @@ import json
 import time
 import uuid
 
+from .github_access import linked_repositories, repository_binding
 from .messages import Message, message_time, message_view, reply_context
 from .store import Store, pack
 
@@ -43,12 +44,16 @@ class Router:
         dream_command = not steer_now and message["text"].strip() == "/dream"
         target = message.get("reply_to_task_id")
         dream_reference = False
+        archived_reference = False
         if target and not dream_command:
-            target_row = db.execute("SELECT role FROM sessions WHERE id=? AND parent=?", (target, chat_sid)).fetchone()
+            target_row = db.execute("""SELECT s.role,a.archived_at FROM sessions s
+                                       LEFT JOIN session_archives a ON a.sid=s.id
+                                       WHERE s.id=? AND s.parent=?""", (target, chat_sid)).fetchone()
             if target_row is None:
                 raise KeyError(target)
             # 回复整理结果仍可作为新的聊天输入，不能插进只运行一次的 Dream 会话。
             dream_reference = target_row["role"] == "dream"
+            archived_reference = target_row["archived_at"] is not None
             if dream_reference:
                 target = None
         history = []
@@ -78,10 +83,12 @@ class Router:
             decision = {"ticket_id": task_sid, "turn_id": turn, "trigger_id": trigger}
             db.execute("UPDATE messages SET routing_state='assigned',task_sid=?,decision=? WHERE id=?",
                        (task_sid, pack(decision), trigger))
-            self.store.event(db, chat_sid, "message.routed", decision)
-            if previous and previous["raw"] is not None and message["source"] == "feishu":
-                self.reply(db, trigger, "已创建 Dream 任务，正在排队。")
+            self._record_assignment(db, chat_sid, decision, None, received_ns)
             response = {"action": "replied", "task_id": task_sid, "trigger_id": trigger, "turn_id": turn}
+        elif archived_reference:
+            # 引用仍能定位原任务；恢复会话后才允许继续向该任务提交。
+            self.reject(db, trigger, "引用的任务已归档。请在看板恢复任务，或发起新任务。")
+            response = {"action": "rejected", "trigger_id": trigger}
         elif steer_now and dream_reference:
             self.reject(db, trigger, "Dream 任务不接收插话。要重新整理，请发送 /dream。")
             response = {"action": "rejected", "trigger_id": trigger}
@@ -99,7 +106,9 @@ class Router:
             response = {"action": "stored"}
             # 明确订阅了该聊天的任务可以后续读取旁观消息，旁观消息本身不启动工作。
             db.execute("""UPDATE sessions SET notes=json_insert(notes,'$[#]',?)
-                          WHERE parent=? AND follow_reason IS NOT NULL""", (pack(body["message"]), chat_sid))
+                          WHERE parent=? AND follow_reason IS NOT NULL
+                          AND NOT EXISTS(SELECT 1 FROM session_archives WHERE sid=sessions.id)""",
+                       (pack(body["message"]), chat_sid))
         self.store.event(db, chat_sid, "message.accepted", {"message_id": message["message_id"], **response})
         db.execute("UPDATE messages SET response=? WHERE id=?", (pack(response), trigger))
         return response
@@ -116,7 +125,7 @@ class Router:
         self.store.event(db, row["sid"], "message.routing", {"trigger_id": trigger})
         return turn
 
-    def assign(self, db, trigger, task_sid=None, *, title=None, scope=None):
+    def assign(self, db, trigger, task_sid=None, *, title=None, scope=None, repository_task=False):
         """路由结果与原消息进入 Worker 收件箱一起提交，重复决定复用已有目标。"""
         row = db.execute("SELECT * FROM messages WHERE id=? AND direction='in'", (trigger,)).fetchone()
         if row is None:
@@ -130,12 +139,30 @@ class Router:
         body = json.loads(row["body"])
         steer_now = body.get("steer_now", False)
         feishu = row["source"] == "feishu" and row["raw"] is not None
+        binding = None
+        if repository_task:
+            # 模型只负责识别改码意图，可信原消息和部署绑定决定是否能访问仓库。
+            payload = json.loads(row["payload"])
+            if task_sid or not feishu or row["chat_type"] != "group" or not payload["mentions_agent"]:
+                return self.reject(db, trigger, "仓库改码需要在已绑定的飞书群中 @ 机器人发起新任务。")
+            try:
+                binding = repository_binding(row["chat_id"])
+            except ValueError as exc:
+                return self.reject(db, trigger, str(exc))
+            if binding is None:
+                return self.reject(db, trigger, "这个飞书群尚未绑定 GitHub 仓库。")
+            if linked_repositories(payload["text"]) - {binding.repository.casefold()}:
+                return self.reject(db, trigger, "消息中的 GitHub 仓库和当前群的授权绑定不一致。")
         delivery = "steer"
         if task_sid:
-            task = db.execute("SELECT state,title FROM sessions WHERE id=? AND parent=? AND role='worker'",
+            task = db.execute("""SELECT s.state,s.title,a.archived_at FROM sessions s
+                                 LEFT JOIN session_archives a ON a.sid=s.id
+                                 WHERE s.id=? AND s.parent=? AND s.role='worker'""",
                               (task_sid, row["sid"])).fetchone()
             if task is None:
                 raise ValueError("目标任务不属于当前聊天")
+            if task["archived_at"] is not None:
+                raise ValueError("目标任务已归档，请选择未归档任务或新建任务")
             if task["state"] == "stopped":
                 if feishu:
                     return self.reject(db, trigger, f"任务「{task['title']}」已停止，这条消息未安排执行。")
@@ -162,17 +189,16 @@ class Router:
         # 每次重分配用新的收件箱请求键，保留原 trigger_id 以关联整条纠错路径。
         request = trigger + "/" + str(len(json.loads(row["excluded"])))
         turn = self.store.submit_message(db, task_sid, body, delivery, request)
+        if binding is not None:
+            db.execute(
+                """INSERT INTO github_deliveries(sid,turn,origin,repository,verify_command)
+                   VALUES(?,?,?,?,?)""",
+                (task_sid, turn, trigger, binding.repository, binding.verify_command),
+            )
         decision = {"ticket_id": task_sid, "turn_id": turn, "trigger_id": trigger}
         db.execute("UPDATE messages SET routing_state='assigned',task_sid=?,decision=? WHERE id=?", (task_sid, pack(decision), trigger))
-        self.store.event(db, row["sid"], "message.routed", decision)
-        if feishu:
-            # 回执与实际投递一起提交，插话入箱只表示已送到当前轮，Worker 到模型边界才会处理。
-            text = {
-                "prompt": f"已新建任务「{title}」，正在排队。",
-                "follow_up": f"已排到任务「{title}」队尾，前面的请求完成后会处理这条。",
-                "steer": f"已将插话送到任务「{title}」的当前轮次，等待下一次模型调用处理。",
-            }[delivery]
-            self.reply(db, trigger, text)
+        self._record_assignment(db, row["sid"], decision, row["router_turn"], body.get("received_ns"))
+        # 分派状态写入看板事件，飞书回执在任务轮次结算后发送。
         return decision
 
     def reject(self, db, trigger, text):
@@ -181,6 +207,17 @@ class Router:
         db.execute("UPDATE messages SET routing_state='ignored',decision=? WHERE id=?", (pack(decision), trigger))
         self.reply(db, trigger, text)
         return decision
+
+    def _record_assignment(self, db, chat_sid, decision, router_turn, received_ns):
+        """将公开分派和内部计时关联到同一个事件 ID，重分派保留独立记录。"""
+        name, started_ns = "直接分派", received_ns
+        if router_turn is not None:
+            row = db.execute("SELECT value FROM steps WHERE turn=? AND key='@run/routing-start'",
+                             (router_turn,)).fetchone()
+            name, started_ns = "Router 分派", json.loads(row["value"]) if row else None
+        event_id = self.store.event(db, chat_sid, "message.routed", decision)
+        self.store.run_step(db, decision["ticket_id"], decision["turn_id"], str(event_id), "routing",
+                            name, "done", started_ns=started_ns)
 
     def handback(self, db, task_sid, trigger, reason):
         """同一任务只能退回一次，后续路由排除该任务，避免循环分配。"""

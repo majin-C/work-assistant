@@ -91,7 +91,39 @@ class Turn:
             (pack(value), self.id, key),
         )
 
-    def effect(self, key, call, *, inputs=None, replay="never"):
+    def _record_call(self, db, key, observation, state):
+        kind, name = observation
+        self.store.run_step(db, self.session_id, self.id, key, kind, name, state,
+                            attempt=self.lease.row["epoch"])
+
+    def _invoke_call(self, key, call, observation):
+        try:
+            return call()
+        except (LostLease, Suspend):
+            # 挂起和失去认领权都不是已确认的失败，时间线依据之后的作业或认领状态结算。
+            raise
+        except Exception:
+            if observation is not None:
+                with self.lease.write() as db:
+                    self._record_call(db, key, observation, "failed")
+            raise
+
+    def observe_tool(self, key, name, call):
+        """记录工具入口，完成的检查点在恢复时沿用原来的执行记录。"""
+        with self.lease.write() as db:
+            row = db.execute("SELECT state FROM steps WHERE turn=? AND key=?", (self.id, key)).fetchone()
+            observation = None if row and row["state"] in ("done", "failed") else ("tool", name)
+            if observation:
+                self._record_call(db, key, observation, "running")
+        value = self._invoke_call(key, call, observation)
+        if observation:
+            # Job 的实际运行状态和耗时由工具进程记录。此处只判断工具调用本身是否报错。
+            failed = isinstance(value, dict) and value.get("error") and "job_id" not in value
+            with self.lease.write() as db:
+                self._record_call(db, key, observation, "failed" if failed else "done")
+        return value
+
+    def effect(self, key, call, *, inputs=None, replay="never", observation=None):
         """在事务外执行用户函数。若上次退出时结果未知，仅 safe 策略允许自动重发。"""
         policy(replay)
         uncertain = False
@@ -110,11 +142,16 @@ class Turn:
                 )
                 self.store.task_event(db, self.session_id, self.id, "task.review")
                 uncertain = True
+            if observation and not uncertain:
+                self._record_call(db, key, observation, "running")
         if uncertain:
             raise Suspend()
-        result = call()
+        result = self._invoke_call(key, call, observation)
         with self.lease.write() as db:
             self._done(db, key, result)
+            if observation:
+                refused = isinstance(result, dict) and result.get("context_too_long")
+                self._record_call(db, key, observation, "failed" if refused else "done")
             self.store.event(
                 db, self.session_id, "step.completed", {"turn": self.id, "key": key}
             )
@@ -130,18 +167,19 @@ class Turn:
             self._done(db, key, value)
             return value
 
-    def start_job(self, key, name, args, *, replay="never", notify=True):
-        """后台启动立即返回稳定 ID，任务轮次可以继续执行，作业由工具进程认领。"""
+    def start_job(self, key, name, args, *, replay="never"):
+        """后台启动立即返回稳定 ID，调用方可用该 ID 读取作业状态和结果。"""
         policy(replay)
         with self.lease.write() as db:
-            old = self._open(db, key, ["background", name, args, replay, notify])
+            old = self._open(db, key, ["background", name, args, replay])
             if old and old["state"] == "done":
                 return json.loads(old["value"])
             job_id = uuid.uuid4().hex
             db.execute(
-                "INSERT INTO jobs(id,turn,key,name,args,policy,state,background,notify) VALUES(?,?,?,?,?,?,'ready',1,?)",
-                (job_id, self.id, key, name, pack(args), replay, int(notify)),
+                "INSERT INTO jobs(id,turn,key,name,args,policy,state,background) VALUES(?,?,?,?,?,?,'ready',1)",
+                (job_id, self.id, key, name, pack(args), replay),
             )
+            self.store.observe_job(db, job_id, "ready")
             value = {"job_id": job_id, "state": "ready"}
             self._done(db, key, value)
             return value
@@ -193,6 +231,7 @@ class Turn:
                     "INSERT INTO jobs(id,turn,key,name,args,policy,state) VALUES(?,?,?,?,?,?,'ready')",
                     (job, self.id, key, name, pack(args), replay),
                 )
+                self.store.observe_job(db, job, "ready")
                 db.execute(
                     "UPDATE steps SET state='waiting' WHERE turn=? AND key=?",
                     (self.id, key),
@@ -285,7 +324,7 @@ def finish_turn(ctx, value, error=None):
             db,
             ctx.session_id,
             "turn.failed" if error else "turn.done",
-            {"turn": ctx.id, "error": error, "result": value},
+            {"turn": ctx.id, "error": error, "result": value, "completed_ns": time.time_ns()},
         )
         if error:
             # 只结算仍归本轮研判的入站消息。已经分派或重排到其他轮次的消息保留其决定。
@@ -327,11 +366,17 @@ def finish_turn(ctx, value, error=None):
 
 def _finish_job(db, lease, result, error, state):
     row = lease.row
-    # 结果、错误和通知状态与作业本身一起保存，认领代次保护整个结算。
+    # 作业结果和状态同事务结算，由认领代次保护。
     db.execute("UPDATE jobs SET state=?,result=?,error=? WHERE id=?", (state, pack(result), error, row["id"]))
+    # 运行库保存可供模型处理的工具错误；看板用实际命令和工具结果标记步骤。
+    failed = isinstance(result, dict) and (result.get("error") or result.get("timed_out") or result.get("exit_code"))
+    observed = state
+    if state == "done" and failed:
+        # GitHub 的已知远端冲突仍可回执原消息，在看板单列为待核对。
+        observed = "review" if result.get("review") is True else "failed"
+    lease.store.observe_job(db, row["id"], observed)
     if row["background"]:
-        # 后台步骤保留启动时记录的 Job ID。通知排到同 Session 后续轮。
-        lease.store.notify_job(db, row["id"])
+        # 显式后台作业的调用方通过原 Job ID 获取结果，当前用户请求只执行原来的轮次。
         sid = db.execute("SELECT sid FROM turns WHERE id=?", (row["turn"],)).fetchone()[0]
     else:
         db.execute(

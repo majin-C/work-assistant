@@ -29,9 +29,10 @@ def watch_parent():
     threading.Thread(target=stop_at_eof, daemon=True).start()
 
 
-def demo_slots(db, port, lease, *, feishu=False):
+def demo_slots(db, port, lease, *, feishu=False, env_file=".env"):
+    # API 进程只用路径读取或保存看板配置；模型密钥仍按既有规则分发。
     roles = (
-        ("router", "api", ["--port", str(port)]),
+        ("router", "api", ["--port", str(port), "--env-file", os.fspath(env_file)]),
         ("router-agent", "router-agent", []),
         ("agent-1", "agent", ["--app", "superagent_runtime.chat_agent"]),
         ("agent-2", "agent", ["--app", "superagent_runtime.chat_agent"]),

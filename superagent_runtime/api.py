@@ -2,19 +2,184 @@
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Path as RoutePath, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from filelock import Timeout
 from starlette.concurrency import run_in_threadpool
 
+from .dashboard import SessionRole, TaskState, execution_overview, session_list, task_board, task_detail, task_list
+from .dashboard_github import DashboardGithubLogin
+from .dashboard_memory import PublicationPreview, enqueue_dream, memory_overview, preview_candidate, publish_candidate
+from .dashboard_model import ModelUpdate, model_settings, save_model_settings
+from .github_access import GithubCommandError
+from .memory import CANDIDATE_ID
 from .messages import ChatType, Message
 from .router import Router
 from .store import Store
 
 
-def create_app(store: Store):
-    app = FastAPI(title="SuperAgent Router")
+def _local_dashboard(request, section, *, write=False):
+    """本机看板的敏感读取和写入限定为自身来源，写入使用 JSON。"""
+    url = request.url
+    origin = request.headers.get("origin")
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip()
+    if url.hostname not in ("127.0.0.1", "localhost", "::1") or (
+            origin and origin != f"{url.scheme}://{url.netloc}"):
+        raise HTTPException(403, f"请在本机看板操作 {section}")
+    if write and media_type != "application/json":
+        raise HTTPException(415, f"{section} 操作需要 JSON 请求")
+
+
+def create_app(store: Store, *, env_file=".env"):
+    github_login = DashboardGithubLogin(store.path)
+    env_path = Path(env_file).resolve()
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            # 服务退出时结束仍在等待用户确认的 gh 进程。
+            github_login.close()
+
+    app = FastAPI(title="SuperAgent Router", lifespan=lifespan)
     router = Router(store)
+    assets = Path(__file__).with_name("dashboard_assets")
+    app.mount("/dashboard/assets", StaticFiles(directory=assets), name="dashboard-assets")
+
+    @app.get("/dashboard", include_in_schema=False)
+    def dashboard():
+        # 页面与 API 同源，启动现有本机 API 即可访问。资源路径随包安装后保持有效。
+        return FileResponse(assets / "index.html", media_type="text/html")
+
+    @app.get("/api/dashboard/github")
+    def dashboard_github(request: Request):
+        _local_dashboard(request, "GitHub")
+        return JSONResponse(github_login.status(), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/dashboard/github/login")
+    def dashboard_github_login(request: Request):
+        _local_dashboard(request, "GitHub", write=True)
+        return JSONResponse(github_login.start(), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/dashboard/github/logout")
+    def dashboard_github_logout(request: Request):
+        _local_dashboard(request, "GitHub", write=True)
+        try:
+            github_login.logout()
+        except GithubCommandError as error:
+            raise HTTPException(409, str(error)) from None
+        return JSONResponse({"state": "signed_out"}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/dashboard/model")
+    def dashboard_model_settings(request: Request):
+        _local_dashboard(request, "模型配置")
+        try:
+            result = model_settings(env_path)
+        except (OSError, UnicodeError):
+            raise HTTPException(500, "无法读取模型配置文件。") from None
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/dashboard/model")
+    async def dashboard_save_model(request: Request):
+        _local_dashboard(request, "模型配置", write=True)
+        try:
+            # FastAPI 的默认字段错误会回显原始输入。手动校验避免把密钥放回响应。
+            update = ModelUpdate.model_validate(await request.json())
+        except ValueError:
+            raise HTTPException(422, "请检查模型名称、API 地址和 API Key 的格式。") from None
+        try:
+            result = await run_in_threadpool(save_model_settings, env_path, update)
+        except UnicodeError:
+            raise HTTPException(500, "模型配置文件无法读取。") from None
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+        except Timeout:
+            raise HTTPException(409, "模型配置正在保存，请稍后重试。") from None
+        except OSError:
+            raise HTTPException(500, "无法写入模型配置文件。") from None
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/dashboard/tasks")
+    def dashboard_tasks(state: TaskState | None = None, limit: int = Query(20, ge=1, le=100),
+                        offset: int = Query(0, ge=0, lt=2**63)):
+        # 浏览器每次读取 SQLite 中已提交的最新状态，禁止 HTTP 缓存复用旧响应。
+        return JSONResponse(task_list(store, state, limit, offset), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/dashboard/tasks/{task_id}")
+    def dashboard_task(task_id: str, turn: int | None = Query(None, ge=1, lt=2**63)):
+        detail = task_detail(store, task_id, turn)
+        if detail is None:
+            raise HTTPException(404, "找不到该任务或轮次")
+        return JSONResponse(detail, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/dashboard/board")
+    def dashboard_board(state: TaskState | None = None, limit: int = Query(20, ge=1, le=100),
+                        offset: int = Query(0, ge=0, lt=2**63)):
+        return JSONResponse(task_board(store, state, limit, offset), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/dashboard/execution")
+    def dashboard_execution(limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0, lt=2**63)):
+        return JSONResponse(execution_overview(store, limit, offset), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/dashboard/sessions")
+    def dashboard_sessions(role: SessionRole | None = None, sid: str | None = None,
+                           limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0, lt=2**63),
+                           archived: bool = False):
+        result = session_list(store, role, limit, offset, sid, archived=archived)
+        if result is None:
+            raise HTTPException(404, "找不到该 Session")
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/dashboard/sessions/{sid}/{action}")
+    def dashboard_session_archive(request: Request, sid: str, action: Literal["archive", "restore"]):
+        _local_dashboard(request, "Session", write=True)
+        try:
+            archived_at = store.set_session_archived(sid, action == "archive")
+        except KeyError:
+            raise HTTPException(404, "找不到该 Session") from None
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from None
+        return JSONResponse({"archived_at": archived_at}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/dashboard/memory")
+    def dashboard_memory():
+        return JSONResponse(jsonable_encoder(memory_overview(store)), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/dashboard/memory/dream", status_code=202)
+    def dashboard_dream(request: Request, _body: dict):
+        _local_dashboard(request, "Memory", write=True)
+        return enqueue_dream(store)
+
+    @app.get("/api/dashboard/memory/candidates/{candidate_id}/preview")
+    def dashboard_memory_preview(candidate_id: str = RoutePath(pattern=f"^{CANDIDATE_ID}$")):
+        try:
+            return JSONResponse(jsonable_encoder(preview_candidate(store, candidate_id)),
+                                headers={"Cache-Control": "no-store"})
+        except FileNotFoundError:
+            raise HTTPException(404, "找不到待处理候选") from None
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/dashboard/memory/candidates/{candidate_id}/publish")
+    def dashboard_memory_publish(request: Request, expected: PublicationPreview,
+                                 candidate_id: str = RoutePath(pattern=f"^{CANDIDATE_ID}$")):
+        _local_dashboard(request, "Memory", write=True)
+        try:
+            publish_candidate(store, candidate_id, expected)
+        except FileNotFoundError:
+            raise HTTPException(404, "候选已不在待处理列表，请刷新") from None
+        except Timeout:
+            raise HTTPException(409, "Dream 正在发布，请稍后重试") from None
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"status": "published"}
 
     @app.post("/messages", status_code=202)
     def submit(msg: Message):

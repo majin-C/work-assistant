@@ -39,4 +39,4 @@ include = ["superagent_runtime*", "pi_agent*", "pi_ai*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-superagent_runtime = ["skills/*/SKILL.md"]
+superagent_runtime = ["skills/*/SKILL.md", "dashboard_assets/*"]

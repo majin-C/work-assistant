@@ -36,6 +36,8 @@ class RouteItem(Arguments):
     title: str | None = Field(default=None, max_length=200)
     scope: str | None = Field(default=None, max_length=1500)
     reason: str | None = Field(default=None, max_length=500)
+    # 只表示真实飞书群的新仓库改码任务，宿主会独立校验目标仓库。
+    repository_task: bool = False
 
 
 class Routes(Arguments):
@@ -55,10 +57,6 @@ class Note(Ticket):
 
 class Handback(Trigger):
     reason: str = Field(min_length=1, max_length=300)
-
-
-class Ack(Trigger):
-    text: str = Field(min_length=1, max_length=1000)
 
 
 class Thread(Arguments):
@@ -98,7 +96,8 @@ class Coordinator:
             ).fetchone()[0]
 
     def task(self, db, sid):
-        row = db.execute("SELECT id,parent FROM sessions WHERE id=? AND parent=? AND role='worker'",
+        row = db.execute("""SELECT id,parent FROM sessions WHERE id=? AND parent=? AND role='worker'
+                            AND NOT EXISTS(SELECT 1 FROM session_archives WHERE sid=sessions.id)""",
                          (sid, self.chat_sid)).fetchone()
         if row is None or (self.role == "worker" and sid != self.ctx.session_id):
             raise ValueError("当前角色不能访问该任务")
@@ -113,7 +112,9 @@ class Coordinator:
 
     def tickets(self, db):
         """主会话仅看到同一聊天的任务摘要，Worker 的上下文访问限于自己的任务。"""
-        rows = db.execute("SELECT id,title,scope,state FROM sessions WHERE parent=? AND role='worker' ORDER BY rowid DESC LIMIT 30",
+        rows = db.execute("""SELECT id,title,scope,state FROM sessions WHERE parent=? AND role='worker'
+                             AND NOT EXISTS(SELECT 1 FROM session_archives WHERE sid=sessions.id)
+                             ORDER BY rowid DESC LIMIT 30""",
                           (self.chat_sid,)).fetchall()
         result = []
         for row in rows:
@@ -212,7 +213,8 @@ class Coordinator:
                 if decision.kind == "accept":
                     if not decision.title:
                         raise ValueError("accept 需要 title")
-                    value = self.router.assign(db, decision.trigger_id, title=decision.title, scope=decision.scope)
+                    value = self.router.assign(db, decision.trigger_id, title=decision.title, scope=decision.scope,
+                                               repository_task=decision.repository_task)
                 elif decision.kind == "attach":
                     if not decision.ticket_id:
                         raise ValueError("attach 需要 ticket_id")
@@ -241,9 +243,11 @@ class Coordinator:
     def stop(self, db, ticket_id):
         self.task(db, ticket_id)
         db.execute("UPDATE sessions SET state='stopped' WHERE id=?", (ticket_id,))
-        for job in db.execute("""SELECT j.id FROM jobs j JOIN turns t ON t.id=j.turn
+        for job in db.execute("""SELECT j.id,j.epoch FROM jobs j JOIN turns t ON t.id=j.turn
                                 WHERE t.sid=? AND j.state IN ('ready','running','review')""", (ticket_id,)).fetchall():
-            db.execute("UPDATE jobs SET state='failed',epoch=epoch+1,error='用户停止任务' WHERE id=?", (job[0],))
+            db.execute("UPDATE jobs SET state='failed',epoch=epoch+1,error='用户停止任务' WHERE id=?", (job["id"],))
+            # 停止任务会作废当前认领；工具的实际退出时间仍可能未知。
+            self.ctx.store.observe_job(db, job["id"], "stopped", attempt=job["epoch"])
         for turn in db.execute("SELECT id FROM turns WHERE sid=? AND state NOT IN ('done','failed')", (ticket_id,)).fetchall():
             db.execute("UPDATE turns SET state='failed',error='用户停止任务',epoch=epoch+1 WHERE id=?", (turn[0],))
             self.ctx.store.task_event(db, ticket_id, turn[0], "task.failed", error="用户停止任务")
@@ -258,9 +262,9 @@ class Coordinator:
             if args.trigger_id == self.ctx.prompt.get("trigger_id") and db.execute("SELECT 1 FROM jobs WHERE turn=?", (self.ctx.id,)).fetchone():
                 raise ValueError("本轮已经启动工具作业，请完成或明确处理已有副作用")
             return self.router.handback(db, self.ctx.session_id, args.trigger_id, args.reason)
-        if name in ("orchestrator_reply", "orchestrator_ack"):
+        if name == "orchestrator_reply":
             trigger = args.trigger_id or self.ctx.prompt.get("trigger_id")
-            if name == "orchestrator_reply" and args.ticket_id:
+            if args.ticket_id:
                 self.task(db, args.ticket_id)
                 if args.purpose == "result":
                     original = json.loads(db.execute("SELECT prompt FROM turns WHERE sid=? ORDER BY id LIMIT 1", (args.ticket_id,)).fetchone()[0])
@@ -329,15 +333,16 @@ class Coordinator:
             self.ctx.store.task_event(db, self.ctx.session_id, self.ctx.id, "task.progress",
                                       report_state=args.state, summary=args.summary)
             db.execute("UPDATE sessions SET state=? WHERE id=?", (args.state, self.ctx.session_id))
-            # 报告本身也是持久化主会话输入，进程退出后仍会被协调器消费。
-            self.ctx.store.new_turn(db, self.chat_sid, {"role": "router", "trigger_id": self.ctx.prompt["trigger_id"],
-                "worker_report": {"ticket_id": self.ctx.session_id, **args.model_dump()}})
-            return {"reported": True, "notification": "orchestrator"}
+            # 看板从任务事件读取进展，人工请求在原轮结算时随最终结果发送。
+            return {"reported": True}
         if name in ("orchestrator_thread_follow", "orchestrator_thread_unrelated", "orchestrator_thread_unsubscribe"):
             if args.thread != self.chat_sid:
                 raise ValueError("线程应使用当前聊天的 thread ID")
             if name == "orchestrator_thread_unsubscribe":
-                changed = db.execute("UPDATE sessions SET follow_reason=NULL WHERE parent=? AND follow_reason IS NOT NULL", (self.chat_sid,)).rowcount
+                changed = db.execute("""UPDATE sessions SET follow_reason=NULL
+                                        WHERE parent=? AND follow_reason IS NOT NULL
+                                        AND NOT EXISTS(SELECT 1 FROM session_archives WHERE sid=sessions.id)""",
+                                     (self.chat_sid,)).rowcount
                 return {"removed": bool(changed), "thread": args.thread}
             if name == "orchestrator_thread_follow":
                 db.execute("UPDATE sessions SET follow_reason=? WHERE id=?", (args.reason, self.ctx.session_id))
@@ -362,7 +367,6 @@ MAIN = {
     "orchestrator_thread_unsubscribe": (Thread, "解除当前聊天的上下文订阅。"),
 }
 WORKER = {
-    "orchestrator_ack": (Ack, "确认收到本任务的请求。"),
     "orchestrator_trigger_handback": (Handback, "退回超出本任务范围的后续输入，让 Router 重新分配。"),
     "orchestrator_report": (Report, "报告任务进展、完成、阻塞、失败或放弃及所需人工动作。"),
     "orchestrator_thread_follow": (ThreadReason, "订阅当前聊天作为本任务的上下文来源。"),

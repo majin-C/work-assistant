@@ -9,6 +9,7 @@ import threading
 from pathlib import Path
 
 from .builtin_tools import IMAGE_BYTES, TEXT_BYTES, format_image, page_text
+from .github_delivery import STAGES, run_github_job
 from .runtime import ReviewJob
 from .sandbox_guest import CANCEL_DIR, USER
 from .store import LostLease
@@ -198,4 +199,6 @@ def read_image(job, args):
         return {"error": str(exc)}
 
 
-TOOLS = {"analyze_text": analyze_text, "bash": run_shell, "read": read_text, "read_image": read_image}
+# GitHub Job 由 Worker 的持久步骤安排，模型工具表不会直接暴露这些宿主操作。
+TOOLS = {"analyze_text": analyze_text, "bash": run_shell, "read": read_text, "read_image": read_image,
+         **dict.fromkeys(STAGES, run_github_job)}

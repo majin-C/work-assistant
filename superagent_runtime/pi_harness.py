@@ -6,6 +6,7 @@ run_agent_loop、工具协议、模型传输和检查点，不加载外部源码
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 from pydantic import TypeAdapter
@@ -36,9 +37,10 @@ from .memory import freeze_stage_args, load_recall, load_stage_args
 from .store import pack
 
 
-# 模型窗口属于 Pi 的模型信息；s08 的压缩触发采用独立且统一的字符计数。
-MODEL = Model(id="deepseek-flash", name="DeepSeek", provider="deepseek",
-              api="superagent-deepseek", base_url="https://api.deepseek.com",
+# Pi 的元数据与实际传输一起读取启动环境；s08 的压缩触发仍采用统一的字符计数。
+model_name, model_url = llm.model_destination(os.environ)
+MODEL = Model(id=model_name, name=model_name, provider="deepseek",
+              api="superagent-deepseek", base_url=model_url,
               context_window=128000, max_tokens=4096)
 MESSAGE = TypeAdapter(UserMessage | AssistantMessage | ToolResultMessage | CompactionSummaryMessage)
 
@@ -171,9 +173,10 @@ class _RuntimeFailure(BaseException):
         self.cause = cause
 
 
-def run_loop(ctx, instruction, context, toolbox, *, active_request, max_steps=12, memory_snapshot=None):
+def run_loop(ctx, instruction, context, toolbox, *, active_request, max_steps=50, memory_snapshot=None):
     """一个逻辑 Session 复用一个 Pi 上下文；每次调度重建轻量循环实例。
 
+    模型步骤按当前轮次计数，默认允许 Router 和 Worker 各完成最多 50 步。
     基线上下文先冻结为步骤，模型、压缩和工具各自有稳定步骤键。工具挂起会
     直接退出本次驱动；重领任务从冻结基线重放，已经完成的外部副作用不会重做。
     """
@@ -270,9 +273,11 @@ def run_loop(ctx, instruction, context, toolbox, *, active_request, max_steps=12
             return value
 
         # 所有时间戳在比较前归一化。工具 schema 也参与输入校验，避免恢复时悄悄换协议。
+        # 看板计时从真正发起的请求开始。已保存的模型检查点由 effect 直接重放。
+        name = ("model", model.id) if getattr(toolbox, "role", None) == "worker" else None
         result = await asyncio.to_thread(ctx.effect, f"pi.model.{index}", request,
                                         inputs=[instruction, _dump(model_context.messages), toolbox.schemas(), memory_snapshot],
-                                        replay="safe")
+                                        replay="safe", observation=name)
         if result.get("context_too_long"):
             snapshot = _dump(state["messages"])
             reduced = await asyncio.to_thread(
@@ -283,9 +288,11 @@ def run_loop(ctx, instruction, context, toolbox, *, active_request, max_steps=12
             model_context.messages = convert_to_llm(state["messages"])
             evidence = await restore_evidence(".retry")
             # 同一模型步骤只补救一次，第二次仍超限就向运行库结算失败。
+            retry_name = ("model", f"{model.id} · 重试") if name else None
             result = await asyncio.to_thread(
                 ctx.effect, f"pi.model.{index}.retry", request,
-                inputs=[instruction, _dump(model_context.messages), toolbox.schemas(), memory_snapshot], replay="safe")
+                inputs=[instruction, _dump(model_context.messages), toolbox.schemas(), memory_snapshot],
+                replay="safe", observation=retry_name)
             if result.get("context_too_long"):
                 raise llm.ContextTooLong("压缩补救后模型仍拒绝上下文")
         state["index"] += 1
@@ -301,7 +308,10 @@ def run_loop(ctx, instruction, context, toolbox, *, active_request, max_steps=12
             key = f"pi.tool.{state['index'] - 1}.{state['tool_index']}"
             state["tool_index"] += 1
             try:
-                value = toolbox.execute(key, name, pack(arguments))
+                if getattr(toolbox, "role", None) == "worker":
+                    value = ctx.observe_tool(key, name, lambda: toolbox.execute(key, name, pack(arguments)))
+                else:
+                    value = toolbox.execute(key, name, pack(arguments))
             except Exception as exc:
                 raise _RuntimeFailure(exc) from exc
             image = value.get("image") if isinstance(value, dict) else None
