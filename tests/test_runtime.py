@@ -6,11 +6,13 @@ import os
 import socket
 import subprocess
 import sys
+import time
 import urllib.request
+from types import SimpleNamespace
 
 import pytest
 
-from superagent_runtime import Store, run_worker
+from superagent_runtime import Store, run_worker, runtime
 from superagent_runtime.examples.demo import demonstrate, stop, wait, worker
 from superagent_runtime.router import Router
 from superagent_runtime.runtime import Lease
@@ -54,6 +56,65 @@ def test_background_job_settles_without_queuing_a_turn(tmp_path, prompt, outcome
         assert db.execute("SELECT state FROM jobs WHERE turn=?", (turn,)).fetchone()[0] == outcome
         [origin] = db.execute("SELECT id,prompt,state FROM turns WHERE sid=?", (sid,)).fetchall()
         assert (origin["id"], json.loads(origin["prompt"]), origin["state"]) == (turn, prompt, "done")
+
+
+@pytest.mark.parametrize("interruption", ["agent-lease", "tool-lease", "tool-review"])
+def test_fast_wait_recovers_original_job_after_interruption(tmp_path, monkeypatch, interruption):
+    store = Store(tmp_path / "db")
+    sid = store.create_session()
+    turn = store.submit(sid, "执行命令")
+    operations = []
+
+    def uncertain(job, args):
+        operations.append(job.id)
+        raise runtime.ReviewJob("命令执行结果未知")
+
+    def interrupt(_):
+        # 快速等待开始时，原 Job 已提交，原轮次暂时还持有 Agent 租约。
+        if interruption == "agent-lease":
+            with store.transaction() as db:
+                db.execute("UPDATE turns SET until=0 WHERE id=?", (turn,))
+            return
+        if interruption == "tool-review":
+            assert run_worker(store, tools={"bash": uncertain}, once=True)
+            return
+        job = store.claim("jobs", 10, ["bash"])
+        operations.append(job["id"])
+        with store.transaction() as db:
+            db.execute("UPDATE jobs SET until=0 WHERE id=?", (job["id"],))
+        assert not store.claim("jobs", 10, ["bash"])
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=time.monotonic, sleep=interrupt,
+                                                        time=time.time, time_ns=time.time_ns))
+
+    def agent(ctx):
+        return ctx.run_job("command", "bash", {}, fast_wait=True)
+
+    assert run_worker(store, agent, once=True)
+    with store.connection() as db:
+        [original_id] = db.execute("SELECT id FROM jobs WHERE turn=?", (turn,)).fetchone()
+    # 恢复已有步骤时跳过一秒窗口，工具认领失联则仅人工结算原 ID。
+    def unexpected_wait(_):
+        pytest.fail("恢复不应重新打开快速等待窗口")
+
+    monkeypatch.setattr(runtime.time, "sleep", unexpected_wait)
+    if interruption == "agent-lease":
+        assert run_worker(store, agent, once=True)
+        with store.connection() as db:
+            assert db.execute("SELECT state FROM turns WHERE id=?", (turn,)).fetchone()[0] == "waiting"
+        assert run_worker(store, tools={"bash": lambda job, _: operations.append(job.id) or "已确认"}, once=True)
+    else:
+        assert not run_worker(store, agent, once=True)
+        with store.connection() as db:
+            assert db.execute("SELECT state FROM turns WHERE id=?", (turn,)).fetchone()[0] == "review"
+        store.resolve(turn, "command", "已确认")
+
+    assert run_worker(store, agent, once=True)
+    with store.connection() as db:
+        [job] = db.execute("SELECT id,state FROM jobs WHERE turn=?", (turn,)).fetchall()
+        row = db.execute("SELECT state,output FROM turns WHERE id=?", (turn,)).fetchone()
+    assert tuple(job) == (original_id, "done") and operations == [original_id]
+    assert row["state"] == "done" and json.loads(row["output"]) == "已确认"
 
 
 def test_queue_steer_replay(tmp_path):

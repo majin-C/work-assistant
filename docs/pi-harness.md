@@ -39,7 +39,7 @@ flowchart LR
 | `pi.archive.N` | 本次模型请求要补入的归档证据和来源 | 已冻结的证据直接复用。若模型调用尚未提交，重试仍收到同样的证据。 |
 | `pi.reactive.N`、`pi.archive.N.retry`、`pi.model.N.retry`，仅 API 拒绝长度时 | 一次补救压缩、重新找回的证据及重试结果 | 首次长度拒绝也保存为模型步骤结果，恢复时直接重放补救路径。 |
 | `pi.model.N` | 系统提示、规范化模型消息、完整工具 schema，以及模型结果 | 已完成请求不重复发送；请求已发出而尚未保存时可能重发。 |
-| `pi.tool.N.M` | 原工具步骤结果，或等待型 Job 与 `waiting` 状态 | 已完成工具复用；等待型 Job 完成后重领本轮。Bash 结果未知继续遵守 `never` 策略，进入 review。 |
+| `pi.tool.N.M` | 原工具步骤结果，或等待型 Job 与步骤状态 | 默认 Bash 在 1 秒窗口内已结算时，本轮直接读取结果。已挂起的轮次在作业结算后重新认领，复用原有步骤。Bash 结果未知时按 `never` 策略进入 `review`。 |
 | `pi.commit` | 最终模型视图与 `agent_contexts` 在同一租约事务提交 | 若这里之后、turn.done 之前退出，仍从 `pi.context` 基线重放已保存步骤，不重复追加消息。 |
 | 轮次结算 | `turns.output/state`、任务事件、后续输入 | 由既有服务发送回复并领取下一可执行轮次。 |
 

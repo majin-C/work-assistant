@@ -22,7 +22,7 @@ Worker 初始输入包含 `ticket_id`、`trigger_id`、所属聊天 `thread`、�
 | `read` | `file_path`，首行 `offset=1`，首行字符位置 `column=0`，行数 `limit=2000`（1–2000） | 返回带行号的 `text`、`file_path` 和 `total_lines`。续读时同时传回 `next_offset` 和 `next_column`，两个游标为 null 表示读完。UTF-8 文件上限 2 MiB，每页含行号最多 64,000 字符。 |
 | `read_image` | `file_path: string` | 工具文字消息带路径和原图 `width`、`height`；单独的用户消息包含 `image_url` 图片块。文件上限 16 MiB，转换成最长边 1568 像素的 JPEG，供支持图片的模型读取。 |
 | `read_archive` | 同 `read` 的路径及分页参数 | 在本机按相同分页协议读取系统生成的对话和工具原文。路径必须是当前 Session 的 `.transcripts/*.jsonl` 或 `.task_outputs/tool-results/*.txt`。 |
-| `bash` | 必填 `description: string`、`command: string`，可选 `timeoutMs: int=300000`，1–300000、`workdir: string=null`、`run_in_background: bool=false` | `job_id`、`type`、`state`。完成后带 `result`，其中包含 `stdout`、`stderr`、`exit_code`、`timed_out`。默认在原轮次等待作业结算，显式后台模式立即返回 Job ID。命令最长 16,384 字符。 |
+| `bash` | 必填 `description: string`、`command: string`，可选 `timeoutMs: int=300000`，1–300000、`workdir: string=null`、`run_in_background: bool=false` | `job_id`、`type`、`state`。完成后带 `result`，其中包含 `stdout`、`stderr`、`exit_code`、`timed_out`。默认入队后快速等待一秒，届时仍未结算则挂起原轮次至作业结算。显式后台模式立即返回 Job ID。命令最长 16,384 字符。 |
 | `job_list` | `{}` | `items`：当前 Session 的作业 ID、类型、状态，以及已有的结果、错误、进度。 |
 | `job_output` | `job_id: string`；`wait: bool=false`；`timeout_ms: int=5000`，0–5000 | 指定 Job 的状态、已有完整输出、错误、进度。可等待最多 5 秒。本实现读取已保存的输出，不提供 DSH 的增量输出游标。 |
 | `job_kill` | `job_id: string`，可选 `reason: string` | 已排队的后台作业可立即取消。运行中的 Bash 返回 `cancel_requested: true`，远端进程确认退出后结算。沙箱和已写入文件保留。已结束或待核对的作业保持原状态。 |

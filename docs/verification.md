@@ -1,5 +1,10 @@
 # 测试与验收记录
 
+## 2026-12-13 Bash 一秒快速等待
+
+- 全量回归 282 项通过，7 项跳过。快速等待专项验证短命令直接返回、长命令释放 Agent Worker、边界结算顺序与原作业恢复。
+- 飞书与 GitHub 交付专项通过 42 项、跳过 1 项。窗口与边界测试使用真实 SQLite 队列和 E2B SDK 替身。 [OpenSpec 验收记录](../openspec/changes/add-bash-fast-wait/tasks.md)
+
 ## 2026-12-08 Workspace 复用 E2B 沙箱
 
 - 全量回归 241 项通过，6 项真实服务联调跳过。Ruff、依赖一致性和差异格式检查通过。

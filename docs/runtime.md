@@ -44,12 +44,12 @@ $database = Join-Path (Get-Location) "agent.sqlite3"
 
 运行库中，`prompt` 和 `follow_up` 排队生成新一轮。`steer` 会在队首轮次的下一个模型边界加入。如果该轮已越过最后一个模型调用，剩余插话会作为后续轮次执行。
 
-默认 Bash 的作业结算后唤醒原轮次，结果通过该工具步骤交还模型。显式后台作业结算时更新原 Job 与作业事件，可凭 Job ID 查询结果。
+默认 Bash 入队后在原轮次快速等待最多一秒。作业已结算时直接交还结果，超出窗口时挂起轮次并由作业结算唤醒。显式后台作业立即返回 Job ID，结算后可凭该 ID 查询结果。
 
 ## 恢复约定
 
 - `ctx.effect(key, call, inputs=..., replay="never")` 执行普通工具。已提交结果会复用。重放策略决定上次执行结果未知时的处理方式。循环中每个逻辑步骤使用可复现且唯一的键，传入会影响结果的 JSON 输入；`@inbox/` 前缀由模型插话边界使用。
-- `ctx.run_job()` 在同一个 SQLite 事务中注册作业、挂起会话。独立工具进程结算时在同一事务中保存结果并唤醒 Session。`safe` 工具的函数体可能多次运行；默认的 `never` 工具在执行中失联后进入人工核对。查实实际返回值后，调用 `Store(db).resolve(turn_id, step_key, confirmed_result)` 继续。事件 `job.uncertain` 和 `step.uncertain` 提供定位信息。
+- `ctx.run_job()` 默认在同一个 SQLite 事务中注册作业并挂起原轮次。启用快速等待时，先提交作业，随后在挂起前复查结果。独立工具进程在同一个事务中保存结果并唤醒已挂起的轮次。`safe` 工具的函数体可能多次运行，默认的 `never` 工具在执行中失联后进入人工核对。查实实际返回值后，调用 `Store(db).resolve(turn_id, step_key, confirmed_result)` 继续。事件 `job.uncertain` 和 `step.uncertain` 提供定位信息。
 - 在步骤回调中完成外部调用。模型结果、工具结果和进度都须可 JSON 序列化。大文件保存在本机持久目录，步骤存路径。保持步骤顺序、键及代码分支可重放；不会恢复任意 Python 栈帧。已知异常作为失败处理。
 - `ctx.spawn(key, prompt)` 创建独立子 Session。`ctx.join(key, sid)` 挂起当前轮，等待目标 Thread **首轮**结果。Thread 依赖应为有向无环关系。Git 示例中的子会话依靠独立检出目录和固定提交进行协作。
 - 每个进程使用独立连接。短事务采用 `BEGIN IMMEDIATE`，租约默认 10 秒，每隔约三分之一个租期续租。认领代次防止过期 worker 向运行库提交结果；对外部系统的副作用由工具使用幂等键保障。就绪检查间隔默认 0.1 秒。机器重启后重新启动 worker 即可继续；数据库放在本机磁盘。

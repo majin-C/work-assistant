@@ -9,6 +9,9 @@ from contextlib import contextmanager
 from .store import LostLease, Suspend, pack
 
 
+FAST_JOB_WAIT_SECONDS = 1.0
+
+
 class Lease:
     """每次状态提交都校验认领代次；后台续租与执行函数使用独立连接。"""
 
@@ -218,8 +221,14 @@ class Turn:
                 )
                 self._done(db, key, None)
 
-    def run_job(self, key, name, args, *, replay="never"):
-        """作业 ID、步骤和挂起状态在同一事务建立，退出时作业仍可被其他进程领取。"""
+    def _park_for_job(self, db, key, name):
+        """调用方持有轮次租约，并已在本事务内确认该步骤仍在等待。"""
+        job = db.execute("SELECT id FROM jobs WHERE turn=? AND key=?", (self.id, key)).fetchone()
+        db.execute("UPDATE turns SET state='waiting' WHERE id=?", (self.id,))
+        self.store.task_event(db, self.session_id, self.id, "task.waiting_tool", job_id=job["id"], tool=name)
+
+    def run_job(self, key, name, args, *, replay="never", fast_wait=False):
+        """登记同步作业。启用快速等待时，首次登记后给短作业一秒交回结果。"""
         policy(replay)
         with self.lease.write() as db:
             row = self._open(db, key, ["job", name, args, replay])
@@ -242,10 +251,32 @@ class Turn:
                     "job.queued",
                     {"turn": self.id, "job": job, "key": key},
                 )
-                self.store.task_event(
-                    db, self.session_id, self.id, "task.waiting_tool", job_id=job, tool=name
-                )
-            db.execute("UPDATE turns SET state='waiting' WHERE id=?", (self.id,))
+            # 只在首次登记时等待。崩溃恢复时复用已有步骤，未结算的作业直接挂起。
+            wait_briefly = row is None and fast_wait
+            if not wait_briefly:
+                self._park_for_job(db, key, name)
+        if wait_briefly:
+            # 先提交登记事务，让 Tool Worker 能立即领取。等待时不持有读连接或写锁。
+            deadline = time.monotonic() + FAST_JOB_WAIT_SECONDS
+            while time.monotonic() < deadline:
+                with self.store.connection() as db:
+                    self.lease.check(db)
+                    state = db.execute(
+                        "SELECT state FROM steps WHERE turn=? AND key=?", (self.id, key),
+                    ).fetchone()[0]
+                remaining = deadline - time.monotonic()
+                if state != "waiting" or remaining <= 0:
+                    break
+                time.sleep(min(0.1, remaining))
+            with self.lease.write() as db:
+                # 与工具结算共用写事务边界。先结算就取结果，先挂起就由结算唤醒。
+                row = db.execute("SELECT state,value FROM steps WHERE turn=? AND key=?",
+                                 (self.id, key)).fetchone()
+                if row["state"] == "done":
+                    return json.loads(row["value"])
+                if row["state"] == "failed":
+                    raise RuntimeError(json.loads(row["value"]))
+                self._park_for_job(db, key, name)
         raise Suspend()
 
     def spawn(self, key, prompt):
@@ -375,23 +406,25 @@ def _finish_job(db, lease, result, error, state):
         # GitHub 的已知远端冲突仍可回执原消息，在看板单列为待核对。
         observed = "review" if result.get("review") is True else "failed"
     lease.store.observe_job(db, row["id"], observed)
-    if row["background"]:
-        # 显式后台作业的调用方通过原 Job ID 获取结果，当前用户请求只执行原来的轮次。
-        sid = db.execute("SELECT sid FROM turns WHERE id=?", (row["turn"],)).fetchone()[0]
-    else:
+    sid = db.execute("SELECT sid FROM turns WHERE id=?", (row["turn"],)).fetchone()[0]
+    if not row["background"]:
+        # 显式后台作业通过原 Job ID 查询。同步作业则把结果写回发起它的持久步骤。
         db.execute(
             "UPDATE steps SET state=?,value=? WHERE turn=? AND key=?",
             (state, pack(error or result), row["turn"], row["key"]),
         )
-        sid = db.execute(
-            "UPDATE turns SET state=? WHERE id=? AND state='waiting' RETURNING sid",
-            ("review" if state == "review" else "ready", row["turn"]),
-        ).fetchone()[0]
-        # 同步工具结果已确定时才能唤醒原轮次。
-        lease.store.task_event(
-            db, sid, row["turn"], "task.review" if state == "review" else "task.queued",
-            job_id=row["id"],
-        )
+        # 快速等待中的原轮已持有 Agent 租约，正常结果只需落盘。结果未知时立即进入核对，
+        # 让快速等待方失去轮次租约，由人工确认后再恢复。
+        changed = db.execute(
+            """UPDATE turns SET state=? WHERE id=?
+               AND (state='waiting' OR (state='running' AND ?='review'))""",
+            ("review" if state == "review" else "ready", row["turn"], state),
+        ).rowcount
+        if changed:
+            lease.store.task_event(
+                db, sid, row["turn"], "task.review" if state == "review" else "task.queued",
+                job_id=row["id"],
+            )
     lease.store.event(
         db, sid, "job.uncertain" if state == "review" else "job." + state,
         {"turn": row["turn"], "job": row["id"], "key": row["key"], "completed_ns": time.time_ns()},

@@ -137,8 +137,8 @@ class Builtins:
             if args.run_in_background:
                 started = self.ctx.start_job(key, "bash", parameters, replay="never")
                 return self.job(started["job_id"])
-            # 普通 Bash 和 read 一样挂起原轮，由工具进程结算后继续。仍返回 Job ID 供证据引用。
-            self.ctx.run_job(key, "bash", parameters, replay="never")
+            # 入队后一秒内结算时，原轮直接取结果。长命令仍通过原 Job 结算后唤醒原轮。
+            self.ctx.run_job(key, "bash", parameters, replay="never", fast_wait=True)
             with self.ctx.store.connection() as db:
                 job = db.execute("SELECT id FROM jobs WHERE turn=? AND key=?", (self.ctx.id, key)).fetchone()
             return self.job(job["id"])

@@ -111,7 +111,7 @@ Router 和 Worker 的模型与工具循环由本地 Python Pi 的 `run_agent_loo
 
 HTTP 请求可以携带 `meta`，例如 `"meta": {"parentId": "msg_100"}`。Router 和 Worker 收到的 `replies_to` 含原消息摘要和 `trigger/<id>/parent` 读取地址。原文超过最近 10 条历史时仍能按 ID 读取。同样支持 `/root` 和 `/thread`，读取范围限定为当前聊天和消息来源。平台消息尚未收录时返回 unavailable。飞书接入保存原生引用 ID，并在答复发送成功后保存机器人消息，供后续引用。
 
-每个 Session 在首次调用 `bash`、`read` 或 `read_image` 时创建一个 E2B Workspace。业务文件只保存在其 `/workspace` 中。工具进程按 SQLite 中的沙箱 ID 重连，E2B 到期自动暂停并保留文件。命令以非 root 身份运行，关闭互联网出站和公网入站，使用 E2B `base` 模板。命令最长 300 秒。默认 Bash 在原轮次等待结果，显式后台作业可用 Job ID 查询。 [工具说明](docs/tool-contracts.md) · [E2B 基础模板](https://docs.e2b.dev/template/quickstart)
+每个 Session 在首次调用 `bash`、`read` 或 `read_image` 时创建一个 E2B Workspace。业务文件只保存在其 `/workspace` 中。工具进程按 SQLite 中的沙箱 ID 重连，E2B 到期自动暂停并保留文件。命令以非 root 身份运行，关闭互联网出站和公网入站，使用 E2B `base` 模板。命令最长 300 秒。默认 Bash 入队后在原轮次等最多 1 秒。已结算便直接返回，届时仍未结算则挂起原轮次，等作业结算再恢复。显式后台调用立即返回可查询的 Job ID。 [工具说明](docs/tool-contracts.md) · [E2B 基础模板](https://docs.e2b.dev/template/quickstart)
 
 同一 Workspace 的远端操作按入队顺序执行。取消 Bash 只停止当前作业进程，已写入的文件保留。Bash 结果未知时进入 `review`，后续远端操作等待核对。本机 `workspaces/<session_id>` 目录供系统归档对话和工具原文，使用 `read_archive` 查看。固定文本统计 `analyze_text` 在本机运行。
 

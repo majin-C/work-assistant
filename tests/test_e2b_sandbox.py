@@ -7,13 +7,14 @@ import os
 import shlex
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from superagent_runtime import Store, chat_agent, llm, router_agent, run_worker, sandbox_tool
+from superagent_runtime import Store, chat_agent, llm, router_agent, run_worker, runtime, sandbox_tool
 from superagent_runtime.api import create_app
 from superagent_runtime.builtin_tools import Bash, Builtins, JobID, JobKill, Read, ReadImage
 from superagent_runtime.runtime import Lease, Turn, finish_turn
@@ -126,6 +127,61 @@ def run_file_tool(store, box, key, name, args):
 def binding(store, sid):
     with store.connection() as db:
         return db.execute("SELECT sandbox_id FROM workspace_sandboxes WHERE sid=?", (sid,)).fetchone()[0]
+
+
+@pytest.mark.parametrize("settle_at", [0.1, 1.0, None], ids=["short", "at-deadline", "after-park"])
+def test_bash_fast_wait_preserves_job_and_turn(tmp_path, cloud, monkeypatch, settle_at):
+    """在实际 SQLite 登记与到点复查之间控制结算顺序，E2B 仅替换网络调用。"""
+    store = Store(tmp_path / "db")
+    with store.transaction() as db:
+        store.new_session(db, "chat", None, role="router")
+        store.new_session(db, "task", "chat")
+    turn = store.submit("task", "检查工作区")
+    tool_store = Store(store.path)
+    args = Bash(description="检查工作区", command="printf OK")
+    clock = 0.0
+    finished = False
+
+    def sleep(seconds):
+        nonlocal clock, finished
+        clock += seconds
+        if settle_at is not None and clock >= settle_at and not finished:
+            # 工具进程必须在 Agent 持有原轮次期间就能确认结果。
+            assert run_worker(tool_store, tools=sandbox_tool.TOOLS, once=True)
+            finished = True
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: clock, sleep=sleep,
+                                                        time=time.time, time_ns=time.time_ns))
+
+    def agent(ctx):
+        return Builtins(ctx).execute("pi.tool.0.0", "bash", args)
+
+    assert run_worker(store, agent, once=True)
+    with store.connection() as db:
+        origin = db.execute("SELECT state,epoch FROM turns WHERE id=?", (turn,)).fetchone()
+        job_id = db.execute("SELECT id FROM jobs WHERE turn=?", (turn,)).fetchone()[0]
+    assert tuple(origin) == ("waiting" if settle_at is None else "done", 1)
+    assert clock == pytest.approx(1.0 if settle_at is None else settle_at)
+
+    if settle_at is None:
+        # 超出窗口后 Agent 可领取其他 Session，之后原轮次只恢复一次。
+        store.submit(store.create_session(), "另一条任务")
+        assert run_worker(store, lambda ctx: {"reply": ctx.prompt}, once=True)
+        assert run_worker(tool_store, tools=sandbox_tool.TOOLS, once=True)
+        assert run_worker(store, agent, once=True)
+
+    with store.connection() as db:
+        origin = db.execute("SELECT state,epoch,output FROM turns WHERE id=?", (turn,)).fetchone()
+        [job] = db.execute("SELECT id,state,epoch,background FROM jobs WHERE turn=?", (turn,)).fetchall()
+    assert (origin["state"], origin["epoch"]) == ("done", 2 if settle_at is None else 1)
+    assert tuple(job) == (job_id, "done", 1, 0)
+    result = json.loads(origin["output"])
+    assert result["job_id"] == job_id and result["result"]["exit_code"] == 0
+    [sandbox] = cloud.instances.values()
+    assert len(sandbox.commands_run) == 1
+    scheduling = [event["kind"] for event in store.events("chat") if event["data"].get("job_id") == job_id]
+    assert scheduling == (["task.waiting_tool", "task.progress", "task.progress", "task.queued"]
+                          if settle_at is None else ["task.progress", "task.progress"])
 
 
 def test_dashboard_follows_http_message_through_router_worker_and_e2b_job(tmp_path, cloud, monkeypatch):
