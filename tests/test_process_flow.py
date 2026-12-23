@@ -16,8 +16,8 @@ from superagent_runtime import Store
 
 
 @pytest.mark.skipif(
-    os.getenv("SUPERAGENT_TEST_E2B") != "1" or os.getenv("SUPERAGENT_TEST_DEEPSEEK") != "1",
-    reason="完整服务联调需要同时开启真实 E2B 和 DeepSeek 测试",
+    os.getenv("SUPERAGENT_TEST_SBX") != "1" or os.getenv("SUPERAGENT_TEST_DEEPSEEK") != "1",
+    reason="完整服务联调需要同时开启真实 Docker Sandboxes 和 DeepSeek 测试",
 )
 def test_demo_processes_route_execute_and_reply(tmp_path, track_live_workspace):
     project = Path(__file__).resolve().parents[1]
@@ -71,9 +71,9 @@ def test_demo_processes_route_execute_and_reply(tmp_path, track_live_workspace):
                     # 确认 CLI 启动的 Router 与 Worker 都实际使用 Pi，并提交了各自的上下文。
                     assert db.execute("SELECT count(*) FROM agent_contexts").fetchone()[0] == 2
                     assert db.execute("SELECT count(*) FROM steps WHERE key LIKE 'pi.model.%' AND state='done'").fetchone()[0] >= 2
-                # 六个独立角色均由真实 CLI 启动；飞书投递另由离线适配器测试覆盖。
+                # 单项工作只要求按需创建一个 Agent 和一个 Tool，空闲池不预建第二个进程。
                 assert all(f"[{role}]" in log_path.read_text(encoding="utf-8", errors="replace")
-                           for role in ("router", "router-agent", "agent-1", "agent-2", "tool-1", "tool-2"))
+                           for role in ("router", "router-agent", "agent-1", "tool-1"))
         finally:
             process.stdin.close()
             process.wait(timeout=15)

@@ -13,7 +13,9 @@ from fastapi.staticfiles import StaticFiles
 from filelock import Timeout
 from starlette.concurrency import run_in_threadpool
 
-from .dashboard import SessionRole, TaskState, execution_overview, session_list, task_board, task_detail, task_list
+from .dashboard import (SessionRole, TaskState, execution_overview, process_overview, session_list,
+                        task_board, task_detail, task_list)
+from .dashboard_bindings import BindingChange, overview, repository_choices, save_binding
 from .dashboard_github import DashboardGithubLogin
 from .dashboard_memory import PublicationPreview, enqueue_dream, memory_overview, preview_candidate, publish_candidate
 from .dashboard_model import ModelUpdate, model_settings, save_model_settings
@@ -22,6 +24,7 @@ from .memory import CANDIDATE_ID
 from .messages import ChatType, Message
 from .router import Router
 from .store import Store
+from .system_prompt import SystemPromptUpdate, WORKER_PROMPT_PATH, save_worker_prompt, worker_prompt_record
 
 
 def _local_dashboard(request, section, *, write=False):
@@ -36,9 +39,11 @@ def _local_dashboard(request, section, *, write=False):
         raise HTTPException(415, f"{section} 操作需要 JSON 请求")
 
 
-def create_app(store: Store, *, env_file=".env"):
+def create_app(store: Store, *, env_file=".env", system_prompt_file=WORKER_PROMPT_PATH):
     github_login = DashboardGithubLogin(store.path)
     env_path = Path(env_file).resolve()
+    # 让 API 的路由与看板写入使用同一个配置源。
+    store.env_file = env_path
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -55,8 +60,40 @@ def create_app(store: Store, *, env_file=".env"):
 
     @app.get("/dashboard", include_in_schema=False)
     def dashboard():
-        # 页面与 API 同源，启动现有本机 API 即可访问。资源路径随包安装后保持有效。
-        return FileResponse(assets / "index.html", media_type="text/html")
+        # 入口决定脚本和样式的版本。浏览器不能按不同任务链接缓存旧入口，否则新版 API
+        # 已返回工具错误，已有链接仍可能展示旧下拉框。静态资源继续按各自版本缓存。
+        return FileResponse(assets / "index.html", media_type="text/html", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/dashboard/bindings")
+    def binding_overview(request: Request):
+        _local_dashboard(request, "仓库管理")
+        try:
+            return JSONResponse(overview(store), headers={"Cache-Control": "no-store"})
+        except (ValueError, OSError):
+            raise HTTPException(422, "无法读取会话绑定，请检查配置文件。") from None
+
+    @app.get("/api/dashboard/repositories")
+    def list_repositories(request: Request):
+        _local_dashboard(request, "仓库管理")
+        try:
+            return JSONResponse(repository_choices(store), headers={"Cache-Control": "no-store"})
+        except GithubCommandError as exc:
+            raise HTTPException(502, str(exc)) from None
+
+    @app.post("/api/dashboard/bindings")
+    async def update_binding(request: Request):
+        # 验收命令可在任务沙箱内执行，因此仅允许本机同源看板写入。
+        _local_dashboard(request, "仓库管理", write=True)
+        try:
+            change = BindingChange.model_validate(await request.json())
+        except ValueError:
+            raise HTTPException(422, "请检查会话和仓库配置，选填的验收命令不能超过 4000 个字符。") from None
+        try:
+            return await run_in_threadpool(save_binding, store, change)
+        except (Timeout, OSError, UnicodeError):
+            raise HTTPException(409, "配置文件暂时无法保存，请稍后重试。") from None
+        except (ValueError, GithubCommandError) as exc:
+            raise HTTPException(422, str(exc)) from None
 
     @app.get("/api/dashboard/github")
     def dashboard_github(request: Request):
@@ -106,6 +143,30 @@ def create_app(store: Store, *, env_file=".env"):
             raise HTTPException(500, "无法写入模型配置文件。") from None
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
+    @app.get("/api/dashboard/system-prompt")
+    def dashboard_system_prompt(request: Request):
+        """直接读取 AGENTS.md 的当前正文，供本机约束信息页面编辑。"""
+        _local_dashboard(request, "System Prompt")
+        try:
+            result = worker_prompt_record(system_prompt_file)
+        except (OSError, UnicodeError, ValueError):
+            raise HTTPException(500, "无法读取 AGENTS.md 中的 Worker 系统提示词。") from None
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/dashboard/system-prompt")
+    async def dashboard_save_system_prompt(request: Request):
+        """保存唯一的 Worker 提示词；格式错误只返回通用提示，不回显用户正文。"""
+        _local_dashboard(request, "System Prompt", write=True)
+        try:
+            update = SystemPromptUpdate.model_validate(await request.json())
+        except ValueError:
+            raise HTTPException(422, "系统提示词不能为空，且不能超过 100000 个字符。") from None
+        try:
+            result = await run_in_threadpool(save_worker_prompt, update.content, system_prompt_file)
+        except (OSError, UnicodeError):
+            raise HTTPException(500, "无法保存 AGENTS.md 中的 Worker 系统提示词。") from None
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
     @app.get("/api/dashboard/tasks")
     def dashboard_tasks(state: TaskState | None = None, limit: int = Query(20, ge=1, le=100),
                         offset: int = Query(0, ge=0, lt=2**63)):
@@ -119,10 +180,39 @@ def create_app(store: Store, *, env_file=".env"):
             raise HTTPException(404, "找不到该任务或轮次")
         return JSONResponse(detail, headers={"Cache-Control": "no-store"})
 
+    @app.post("/api/dashboard/tasks/{task_id}/{action}")
+    def control_task(request: Request, task_id: str, action: Literal["pause", "continue"]):
+        # 与失败续跑分开，暂停和继续不改动已保存的模型回复、工具结果或轮次编号。
+        _local_dashboard(request, "任务控制", write=True)
+        try:
+            with store.transaction() as db:
+                state = store.set_task_paused(db, task_id, action == "pause")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"state": state}
+
+    @app.post("/api/dashboard/tasks/{task_id}/turns/{turn}/resume", status_code=202)
+    def resume_model_turn(request: Request, task_id: str, turn: int = RoutePath(ge=1, lt=2**63),
+                          epoch: int = Query(ge=1, lt=2**63)):
+        # POST 只恢复与本机页面所见代次一致的失败步骤，GET 和页面轮询不会派发任务。
+        _local_dashboard(request, "任务续跑", write=True)
+        try:
+            with store.transaction() as db:
+                store.resume_model_turn(db, task_id, turn, epoch)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from None
+        return {"task_id": task_id, "turn_id": turn, "state": "ready"}
+
     @app.get("/api/dashboard/board")
     def dashboard_board(state: TaskState | None = None, limit: int = Query(20, ge=1, le=100),
                         offset: int = Query(0, ge=0, lt=2**63)):
         return JSONResponse(task_board(store, state, limit, offset), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/dashboard/processes")
+    def dashboard_processes(request: Request):
+        # PID 和当前任务仅供本机查看，不允许跨站读取或缓存过期的进程状态。
+        _local_dashboard(request, "进程状态")
+        return JSONResponse(process_overview(store), headers={"Cache-Control": "no-store"})
 
     @app.get("/api/dashboard/execution")
     def dashboard_execution(limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0, lt=2**63)):

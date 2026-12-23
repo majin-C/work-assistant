@@ -5,11 +5,14 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from functools import cached_property
 
 from .store import LostLease, Suspend, pack
+from .tool_diagnostics import tool_error
 
 
 FAST_JOB_WAIT_SECONDS = 1.0
+IDLE_SECONDS = 60
 
 
 class Lease:
@@ -44,6 +47,10 @@ class Lease:
                 return
 
 
+class PauseRequested(BaseException):
+    """像等待工具一样退出当前执行栈，避免被工具的普通异常处理转成失败。"""
+
+
 class Turn:
     def __init__(self, lease):
         self.lease = lease
@@ -51,6 +58,15 @@ class Turn:
         self.id, self.session_id = lease.row["id"], lease.row["sid"]
         self.prompt = json.loads(lease.row["prompt"])
         self.used = set()
+
+    @cached_property
+    def pi_context(self):
+        """归属判断和业务循环共享本轮冻结的历史，重放时绝不读取本轮已提交的新结果。"""
+        def baseline(db):
+            row = db.execute("SELECT messages FROM agent_contexts WHERE sid=?", (self.session_id,)).fetchone()
+            return json.loads(row[0]) if row else []
+
+        return self.atomic("pi.context", None, baseline)
 
     def initial_prompt(self):
         """取本 Session 首轮的原始输入。输入在入队时已固定，与该轮是否成功无关。"""
@@ -70,7 +86,13 @@ class Turn:
             )
             return [(json.loads(r[0]), json.loads(r[1])) for r in rows]
 
+    def _check_pause(self, db):
+        # 只在开启下一步之前让出执行权。已发出的请求必须先保存结果，避免继续时重复执行。
+        if db.execute("SELECT 1 FROM task_pauses WHERE sid=?", (self.session_id,)).fetchone():
+            raise PauseRequested()
+
     def _open(self, db, key, spec):
+        self._check_pause(db)
         if not key or key in self.used:
             raise ValueError(f"本轮步骤键应唯一且非空: {key!r}")
         self.used.add(key)
@@ -94,10 +116,15 @@ class Turn:
             (pack(value), self.id, key),
         )
 
-    def _record_call(self, db, key, observation, state):
+    def _record_call(self, db, key, observation, state, *, error=None):
         kind, name = observation
+        # 参数校验和直接抛出的异常有时没有完成检查点，必须在本次执行结束时记下安全摘要。
+        # 不使用轮次级错误替代工具错误，否则同一轮的多个工具会显示相同的失败原因。
+        reason = None
+        if kind == "tool" and state == "failed":
+            reason = tool_error(error) or "工具调用报错，详情未公开"
         self.store.run_step(db, self.session_id, self.id, key, kind, name, state,
-                            attempt=self.lease.row["epoch"])
+                            attempt=self.lease.row["epoch"], reason=reason)
 
     def _invoke_call(self, key, call, observation):
         try:
@@ -105,15 +132,16 @@ class Turn:
         except (LostLease, Suspend):
             # 挂起和失去认领权都不是已确认的失败，时间线依据之后的作业或认领状态结算。
             raise
-        except Exception:
+        except Exception as exc:
             if observation is not None:
                 with self.lease.write() as db:
-                    self._record_call(db, key, observation, "failed")
+                    self._record_call(db, key, observation, "failed", error=f"{type(exc).__name__}: {exc}")
             raise
 
     def observe_tool(self, key, name, call):
         """记录工具入口，完成的检查点在恢复时沿用原来的执行记录。"""
         with self.lease.write() as db:
+            self._check_pause(db)
             row = db.execute("SELECT state FROM steps WHERE turn=? AND key=?", (self.id, key)).fetchone()
             observation = None if row and row["state"] in ("done", "failed") else ("tool", name)
             if observation:
@@ -121,9 +149,9 @@ class Turn:
         value = self._invoke_call(key, call, observation)
         if observation:
             # Job 的实际运行状态和耗时由工具进程记录。此处只判断工具调用本身是否报错。
-            failed = isinstance(value, dict) and value.get("error") and "job_id" not in value
+            error = value.get("error") if isinstance(value, dict) and "job_id" not in value else None
             with self.lease.write() as db:
-                self._record_call(db, key, observation, "failed" if failed else "done")
+                self._record_call(db, key, observation, "failed" if error else "done", error=error)
         return value
 
     def effect(self, key, call, *, inputs=None, replay="never", observation=None):
@@ -394,6 +422,10 @@ def finish_turn(ctx, value, error=None):
             (ctx.session_id,),
         )
 
+        # 暂停可能恰好撞上最后一次模型回复。已自然结束时不能留下阻塞未来消息的标记。
+        if not ctx.store.queue_head(db, ctx.session_id):
+            db.execute("DELETE FROM task_pauses WHERE sid=?", (ctx.session_id,))
+
 
 def _finish_job(db, lease, result, error, state):
     row = lease.row
@@ -434,7 +466,7 @@ def _finish_job(db, lease, result, error, state):
 def finish_job(lease, result, error=None, *, review=False):
     with lease.write() as db:
         if lease.row["name"] == "bash" and not review:
-            # 取消请求和结算竞争时，以同一事务内的作业记录为准。已产生的远端文件保留。
+            # 取消请求和结算竞争时，以同一事务内的作业记录为准。已产生的沙箱文件保留。
             cancellation = db.execute("SELECT error FROM jobs WHERE id=?", (lease.row["id"],)).fetchone()[0]
             if cancellation:
                 result, error = None, cancellation
@@ -442,7 +474,8 @@ def finish_job(lease, result, error=None, *, review=False):
 
 
 def run_worker(
-    store, run_turn=None, *, tools=None, lease_seconds=10, poll=0.1, once=False, queue="worker"
+    store, run_turn=None, *, tools=None, lease_seconds=10, poll=0.1, once=False, queue="worker",
+    wake=None,
 ):
     """一个进程运行一个角色。普通异常会写入持久记录；崩溃由租约到期接管。"""
     # 在领取工作前拒绝 NaN 和无穷大，否则新租约可能失效或永远无法由其他进程接管。
@@ -450,7 +483,12 @@ def run_worker(
             or not 0 < poll < float("inf") or queue not in ("worker", "router", "dream")):
         raise ValueError("必须指定一个角色，时间参数须为有限正数")
     table = "turns" if tools is None else "jobs"
+    # 受管工作池从能够认领时开始计时，不把进程冷启动时间算进去。
+    idle_since = time.monotonic()
     while True:
+        # 先清除旧事件再查库。认领过程中到达的新通知会保留到 wait，避免空读和睡眠间丢失唤醒。
+        if wake is not None:
+            wake.clear()
         row = store.claim(table, lease_seconds, tuple(tools or ()), queue)
         if row:
             lease = Lease(store, table, row, lease_seconds)
@@ -463,6 +501,10 @@ def run_worker(
                     try:
                         result = run_turn(ctx)
                         finish_turn(ctx, result)
+                    except PauseRequested:
+                        # 原轮次重新排队，暂停标记阻止认领。若用户已点继续，ready 事件会再次唤醒池。
+                        with lease.write() as db:
+                            db.execute("UPDATE turns SET state='ready',until=0 WHERE id=?", (ctx.id,))
                     except (LostLease, Suspend):
                         raise
                     except Exception as exc:
@@ -483,7 +525,19 @@ def run_worker(
             finally:
                 stop.set()
                 heartbeat.join()
+                if store.slot:
+                    store.release_slot()
+                # 包括挂起、正常结束和租约失效，均从本次离开执行函数后重新计算连续空闲时间。
+                idle_since = time.monotonic()
         if once:
             return bool(row)
         if not row:
-            time.sleep(poll)
+            # 先在事务内尝试认领，只有确实没有拿到工作才主动返回。父进程不会按旧快照杀忙碌进程。
+            if wake is not None:
+                remaining = IDLE_SECONDS - (time.monotonic() - idle_since)
+                if remaining <= 0:
+                    return
+                wake.wait(remaining)
+            else:
+                # 独立运行的 Worker 和常驻 Router 使用各自的原队列，没有监督器的派工管道。
+                time.sleep(poll)

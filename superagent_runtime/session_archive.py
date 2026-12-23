@@ -20,7 +20,7 @@ def path_kind(path):
 
 
 def session_directory(db_path, session_id):
-    """沿用已记录的归档目录。业务文件由远端 Workspace 独立持有。"""
+    """沿用已记录的归档目录。业务文件由本地沙箱 独立持有。"""
     parent = Path(db_path).parent / "workspaces"
     parent.mkdir(exist_ok=True)
     if path_kind(parent) != "dir":

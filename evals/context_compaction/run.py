@@ -156,7 +156,7 @@ def run_arm(case, root, enabled):
             raise
 
     def agent(ctx):
-        # 沿用生产每轮 12 次普通请求的上限。摘要和读档都经过真实模型调用。
+        # 与生产共用 Pi 循环，模型自行结束读档。摘要和读档都经过真实模型调用。
         return pi_harness.run_loop(ctx, INSTRUCTION, ctx.prompt, ArchiveReader(ctx, reads),
                                    active_request=ctx.prompt["message"])
 

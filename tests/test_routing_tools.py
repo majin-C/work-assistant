@@ -31,6 +31,41 @@ def tool(name, arguments):
     }]}
 
 
+@pytest.mark.parametrize("compressed", [False, True])
+def test_scope_forks_session_without_committing_rejected_input(tmp_path, monkeypatch, compressed):
+    """只有中间轮次包含代号。判断必须看到代号，拒绝后历史逐字节保持不变。"""
+    store = Store(tmp_path / "db")
+    router = Router(store)
+    target = seed(router, "start", "设计推荐系统")
+    branches = []
+
+    def model(messages, **options):
+        if options.get("schema"):
+            branches.append(messages)
+            return {"belongs": len(branches) == 1, "reason": "判断分支专用标记"}
+        return {"role": "assistant", "content": "第二版采用双塔，代号 K-93"}
+
+    monkeypatch.setattr(llm, "request", model)
+    assert run_worker(store, chat_agent.run_turn, once=True)
+    if compressed:
+        # 使用压缩器实际生成的 Pi 消息结构，覆盖已压缩基线。
+        from superagent_runtime.context_compact import ContextCompactor
+        summary = ContextCompactor(tmp_path).summary_message("Compacted", "设计推荐系统", "代号 K-93", "history.jsonl")
+        with store.transaction() as db:
+            db.execute("UPDATE agent_contexts SET messages=? WHERE sid=?", (json.dumps([summary]), target))
+    router.accept(message("follow", "按第二版继续", reply_to_task_id=target))
+    assert run_worker(store, chat_agent.run_turn, once=True)
+    with store.connection() as db:
+        saved = db.execute("SELECT messages FROM agent_contexts WHERE sid=?", (target,)).fetchone()[0]
+    assert "K-93" in json.dumps(branches[0][1:-1])
+    assert "按第二版继续" in saved and "判断分支专用标记" not in saved
+    router.accept(message("unrelated", "写一份旅游攻略", reply_to_task_id=target))
+    assert run_worker(store, chat_agent.run_turn, once=True)
+    assert "按第二版继续" in json.dumps(branches[1][1:-1], ensure_ascii=False)
+    with store.connection() as db:
+        assert db.execute("SELECT messages FROM agent_contexts WHERE sid=?", (target,)).fetchone()[0] == saved
+
+
 def test_rule_and_model_route_use_separate_queues(tmp_path, monkeypatch):
     store = Store(tmp_path / "db")
     router = Router(store)
@@ -117,7 +152,7 @@ def test_worker_context_resources_and_file_tools_are_isolated(tmp_path):
     assert ctx.session_id == first
     assert "orchestrator_route" not in box.names()
     assert set(("skill", "read", "read_image", "bash", "job_list", "job_output", "job_kill")).issubset(box.names())
-    result = box.execute("forbidden", "orchestrator_read", json.dumps({"resource": f"ticket/{second}"}))
+    result = box.execute("forbidden", "orchestrator_read", json.dumps({"resource": "ticket", "ticket_id": second}))
     assert "error" in result
     assert "error" in box.execute("escape", "read", json.dumps({"file_path": "../other/.env"}))
     # Windows 上的业务文件不能通过本机归档工具访问。
@@ -199,6 +234,8 @@ def test_unrelated_steer_is_returned_while_original_tool_result_continues(tmp_pa
 
     def model(messages, **options):
         if options.get("schema"):
+            # 插话判断能看到本轮尚未提交的工具调用和对应结果。
+            assert any(item["role"] == "tool" and "non_empty_lines" in item["content"] for item in messages)
             return {"belongs": False, "reason": "露营属于其他任务"}
         if messages[-1]["role"] == "tool":
             # 错投的插话在模型边界已被退回，业务报告阶段继续处理原工具的真实结果。

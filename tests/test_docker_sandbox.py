@@ -1,11 +1,10 @@
-"""Workspace 测试使用真实工具队列与 SQLite，只替换 E2B SDK 的网络边界。"""
+"""Workspace 测试使用真实工具队列与 SQLite，只替换本地 sbx 命令边界。"""
 
 import base64
 import io
 import json
 import os
-import shlex
-import sys
+import subprocess
 import threading
 import time
 from types import SimpleNamespace
@@ -16,11 +15,11 @@ from PIL import Image
 
 from superagent_runtime import Store, chat_agent, llm, router_agent, run_worker, runtime, sandbox_tool
 from superagent_runtime.api import create_app
-from superagent_runtime.builtin_tools import Bash, Builtins, JobID, JobKill, Read, ReadImage
+from superagent_runtime.builtin_tools import Bash, Builtins, JobOutput, JobKill, Read, ReadImage
 from superagent_runtime.runtime import Lease, Turn, finish_turn
 from superagent_runtime.sandbox_guest import CANCEL_DIR, USER
 from superagent_runtime.store import Suspend
-from superagent_runtime.supervisor import demo_slots
+from superagent_runtime import docker_sandbox
 
 
 def image_bytes():
@@ -30,12 +29,9 @@ def image_bytes():
 
 
 class FakeSandbox:
-    """一个 SDK 沙箱对象代表一块独立磁盘，重连时返回同一个对象。"""
+    """每个虚拟机有独立的客体文件、执行记录和取消信号。"""
 
-    def __init__(self, sandbox_id):
-        self.sandbox_id = sandbox_id
-        self.commands = SimpleNamespace(run=self.run)
-        self.files = SimpleNamespace(read=self.read, write=self.write)
+    def __init__(self):
         self.disk = {}
         self.marks = set()
         self.commands_run = []
@@ -47,15 +43,21 @@ class FakeSandbox:
     def success(stdout="", exit_code=0):
         return {"stdout": stdout, "stderr": "", "exit_code": exit_code, "timed_out": False}
 
-    def run(self, command, *, user, **options):
-        assert user == "root"
-        if command.startswith("(id -u "):
+    def run(self, args, data):
+        if "/bin/sh" in args:
+            assert f"useradd --create-home --shell /bin/bash {USER}" in args[-1]
             self.bootstrap_count += 1
-            return SimpleNamespace()
-        operation, raw = shlex.split(command)[-2:]
-        payload = json.loads(raw)
-        self.commands_run.append((operation, payload, options))
-        if operation == "inspect":
+            return b""
+        if "/usr/bin/touch" in args:
+            assert args[-1].startswith(CANCEL_DIR.as_posix() + "/")
+            self.marks.add(args[-1].rsplit("/", 1)[-1])
+            self.cancelled.set()
+            return b""
+        operation, payload = args[-1], json.loads(data)
+        assert "-i" in args and "-t" not in args and sandbox_tool.GUEST in args
+        self.commands_run.append((operation, payload))
+        if operation == "read":
+            assert f"--reuid={USER}" in args
             requested = payload["file_path"]
             path = requested if requested.startswith("/") else "/workspace/" + requested
             if path not in self.disk:
@@ -63,40 +65,48 @@ class FakeSandbox:
             elif len(self.disk[path]) > payload["limit"]:
                 reply = {"error": "文件超过工具大小上限"}
             else:
-                reply = {"path": path}
-            return SimpleNamespace(stdout=json.dumps(reply))
-        assert operation == "bash" and options["background"]
-        return SimpleNamespace(pid=123, wait=lambda: SimpleNamespace(stdout=json.dumps(self.execute(payload))))
-
-    def read(self, path, *, format, user, **_):
-        assert format == "bytes" and user == USER
-        return self.disk[path]
-
-    def write(self, path, value, *, user, **_):
-        # 唯一直接写入是传给受信命令的取消标记，业务文件不会从主机上传。
-        assert path.startswith(CANCEL_DIR.as_posix() + "/") and user == "root" and value == "cancel"
-        self.marks.add(path.rsplit("/", 1)[-1])
-        self.cancelled.set()
+                reply = {"content": base64.b64encode(self.disk[path]).decode()}
+        else:
+            assert operation == "bash" and payload["command"] not in args
+            reply = self.execute(payload)
+        return json.dumps(reply).encode()
 
 
 @pytest.fixture
-def cloud(monkeypatch):
-    monkeypatch.setenv("E2B_API_KEY", "fixture")
-    instances, creates, connects = {}, [], []
+def local(monkeypatch):
+    """保留生产 CLI 参数、SQLite 租约和进程调度。仅替换真正访问 sbx 的函数。"""
+    state = SimpleNamespace(instances={}, creates=[], denied=[], secrets=b"", rules=[
+        {"id": "default-deny-all", "decision": "deny", "status": "active", "resources": ["**"]},
+        {"id": "balanced", "decision": "allow", "status": "active",
+         "resources": [*docker_sandbox.GITHUB, "pypi.org:443", "example.com:443"]},
+    ])
 
-    def create(**options):
-        creates.append(options)
-        sandbox = FakeSandbox(f"e2b-{len(creates)}")
-        instances[sandbox.sandbox_id] = sandbox
-        return sandbox
+    def command(*args, data=None, timeout=60):
+        if args == ("ls", "-q"):
+            return "\n".join(state.instances).encode()
+        if args[0] == "create":
+            assert args[1:3] == ("shell", "--name")
+            # 禁止从远端拉取同名模板，避免不同机器默默使用不同的开发环境。
+            assert args[args.index("--template") + 1] == "superagent-base:v2"
+            assert args[args.index("--pull") + 1] == "never"
+            name = args[3]
+            assert name not in state.instances and "--cloud" not in args and "--mount" not in args
+            state.creates.append(name)
+            state.instances[name] = FakeSandbox()
+            return b""
+        if args[0] == "secret":
+            return state.secrets
+        if args[:2] == ("policy", "ls"):
+            return json.dumps({"rules": state.rules}).encode()
+        if args[:4] == ("policy", "deny", "network", "--sandbox"):
+            state.denied.append((args[4], args[5]))
+            return b""
+        assert args[0] == "exec" and args[2:4] == ("-u", "root")
+        name = next(arg for arg in args if arg in state.instances)
+        return state.instances[name].run(args, data)
 
-    def connect(sandbox_id, **options):
-        connects.append((sandbox_id, options))
-        return instances[sandbox_id]
-
-    sdk = SimpleNamespace(create=create, connect=connect)
-    monkeypatch.setitem(sys.modules, "e2b", SimpleNamespace(Sandbox=sdk))
-    return SimpleNamespace(instances=instances, creates=creates, connects=connects, sdk=sdk)
+    monkeypatch.setattr(docker_sandbox, "sbx", command)
+    return state
 
 
 def toolbox(store, sid=None):
@@ -105,7 +115,8 @@ def toolbox(store, sid=None):
 
 
 def claim_box(store):
-    return Builtins(Turn(Lease(store, "turns", store.claim("turns", 60), 60)))
+    # 手动认领没有生产 Worker 的心跳线程，给真实虚拟机首次下载模板留出时间。
+    return Builtins(Turn(Lease(store, "turns", store.claim("turns", 900), 900)))
 
 
 def enqueue_bash(box, key="bash", command="printf OK"):
@@ -130,8 +141,8 @@ def binding(store, sid):
 
 
 @pytest.mark.parametrize("settle_at", [0.1, 1.0, None], ids=["short", "at-deadline", "after-park"])
-def test_bash_fast_wait_preserves_job_and_turn(tmp_path, cloud, monkeypatch, settle_at):
-    """在实际 SQLite 登记与到点复查之间控制结算顺序，E2B 仅替换网络调用。"""
+def test_bash_fast_wait_preserves_job_and_turn(tmp_path, local, monkeypatch, settle_at):
+    """在实际 SQLite 登记与到点复查之间控制结算顺序，仅替换虚拟机 CLI 调用。"""
     store = Store(tmp_path / "db")
     with store.transaction() as db:
         store.new_session(db, "chat", None, role="router")
@@ -177,15 +188,17 @@ def test_bash_fast_wait_preserves_job_and_turn(tmp_path, cloud, monkeypatch, set
     assert tuple(job) == (job_id, "done", 1, 0)
     result = json.loads(origin["output"])
     assert result["job_id"] == job_id and result["result"]["exit_code"] == 0
-    [sandbox] = cloud.instances.values()
+    [sandbox] = local.instances.values()
     assert len(sandbox.commands_run) == 1
     scheduling = [event["kind"] for event in store.events("chat") if event["data"].get("job_id") == job_id]
     assert scheduling == (["task.waiting_tool", "task.progress", "task.progress", "task.queued"]
                           if settle_at is None else ["task.progress", "task.progress"])
 
 
-def test_dashboard_follows_http_message_through_router_worker_and_e2b_job(tmp_path, cloud, monkeypatch):
-    """只替换模型和 SDK，实际运行消息入口、角色循环、作业和看板查询。"""
+def test_dashboard_follows_http_message_through_router_worker_and_sbx_job(tmp_path, local, monkeypatch):
+    """只替换模型和 sbx，实际运行消息入口、角色循环、作业和看板查询。"""
+    # 此用例的虚拟命令只有 pwd 或 printf，前后版本一致；真实快照和队列由子 Agent 联调覆盖。
+    monkeypatch.setattr("superagent_runtime.review_gate.snapshot", lambda *a, **kw: {"tree": "same", "diff": ""})
     store = Store(tmp_path / "db", memory_dir=tmp_path / "memory")
 
     def model(messages, **options):
@@ -226,18 +239,18 @@ def test_dashboard_follows_http_message_through_router_worker_and_e2b_job(tmp_pa
         assert completed[2]["queue_ms"] >= 0 and completed[2]["duration_ms"] >= 0
         assert [step["kind"] for step in completed] == ["routing", "model", "tool", "model"]
         assert client.get(url).json()["turns"] == [{"turn_id": turn, "state": "done"}]
-        [sandbox] = cloud.instances.values()
+        [sandbox] = local.instances.values()
         assert sandbox.commands_run[0][1]["command"] == "printf OK"
 
 
-def test_bash_text_and_image_use_one_workspace_after_restarting_workers(tmp_path, cloud):
+def test_bash_text_and_image_use_one_workspace_after_restarting_workers(tmp_path, local):
     store = Store(tmp_path / "db")
     box = toolbox(store)
     sid = box.ctx.session_id
     first = enqueue_bash(box, "first")
     assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
     sandbox_id = binding(store, sid)
-    sandbox = cloud.instances[sandbox_id]
+    sandbox = local.instances[sandbox_id]
 
     def edit(payload):
         if payload["command"] == "write":
@@ -251,7 +264,7 @@ def test_bash_text_and_image_use_one_workspace_after_restarting_workers(tmp_path
     assert box.job(first)["progress"]["sandbox_id"] == box.job(job_id)["progress"]["sandbox_id"] == sandbox_id
     assert sandbox.bootstrap_count == 1
 
-    # 完成原轮后，从新 Store 实例提交下一轮。远端文件仍可被原 Workspace 的两个读取工具访问。
+    # 完成原轮后，从新 Store 实例提交下一轮。虚拟机内的文件仍可被原 Workspace 的两个读取工具访问。
     finish_turn(box.ctx, {"reply": "已写入"})
     assert not run_worker(store, lambda ctx: {"silent": True}, once=True)
     box = toolbox(Store(store.path), sid)
@@ -262,13 +275,9 @@ def test_bash_text_and_image_use_one_workspace_after_restarting_workers(tmp_path
     assert image["image"].startswith("data:image/jpeg;base64,")
     assert not (box.directory / "说明.txt").exists() and not (box.directory / "figure.png").exists()
     assert not (tmp_path / "sandbox-jobs").exists()
-    assert len(cloud.creates) == 1
-    assert cloud.creates[0]["metadata"] == {"workspace_id": sid}
-    assert cloud.creates[0]["idempotency_key"] == sid
-    assert cloud.creates[0]["lifecycle"] == {"on_timeout": "pause"}
-    assert cloud.creates[0]["allow_internet_access"] is False
-    assert cloud.creates[0]["network"] == {"allow_public_traffic": False}
-    assert [identifier for identifier, _ in cloud.connects] == [sandbox_id] * 3
+    assert len(local.creates) == 1
+    assert local.creates == [sandbox_id]
+    assert local.denied[0] == (sandbox_id, "example.com:443,pypi.org:443")
 
     # 不同 Session 可以创建自己的沙箱，即使试读同名文件也无法看到上一题的文件。
     finish_turn(box.ctx, {"reply": "已读取"})
@@ -278,7 +287,7 @@ def test_bash_text_and_image_use_one_workspace_after_restarting_workers(tmp_path
     assert binding(store, other.ctx.session_id) != sandbox_id
 
 
-def test_connection_failure_keeps_binding_instead_of_creating_empty_workspace(tmp_path, cloud, monkeypatch):
+def test_connection_failure_keeps_binding_instead_of_creating_empty_workspace(tmp_path, local, monkeypatch):
     store = Store(tmp_path / "db")
     box = toolbox(store)
     enqueue_bash(box)
@@ -286,48 +295,40 @@ def test_connection_failure_keeps_binding_instead_of_creating_empty_workspace(tm
     sid = box.ctx.session_id
     sandbox_id = binding(store, sid)
 
-    def unavailable(*args, **kwargs):
-        raise TimeoutError("连接失败")
-
-    monkeypatch.setattr(cloud.sdk, "connect", unavailable)
+    # 模拟已初始化的虚拟机被外部移除；读取不能触发空白重建。
+    local.instances.clear()
     box, value = run_file_tool(store, box, "unavailable", "read", Read(file_path="result.txt"))
-    assert sandbox_id in value["error"] and len(cloud.creates) == 1
+    assert sandbox_id in value["error"] and len(local.creates) == 1
     assert binding(store, sid) == sandbox_id
 
 
-def test_bootstrap_interruption_retries_in_the_original_workspace(tmp_path, cloud, monkeypatch):
+def test_bootstrap_interruption_retries_in_the_original_workspace(tmp_path, local, monkeypatch):
     store = Store(tmp_path / "db")
     box = toolbox(store)
-    original = cloud.sdk.create
+    original = docker_sandbox.initialize
 
-    def create(**options):
-        sandbox = original(**options)
+    def first_bootstrap(name):
+        monkeypatch.setattr(docker_sandbox, "initialize", original)
+        raise RuntimeError("初始化响应中断")
 
-        def first_bootstrap(command, **kwargs):
-            sandbox.commands.run = sandbox.run
-            raise ConnectionError("初始化响应中断")
-
-        sandbox.commands.run = first_bootstrap
-        return sandbox
-
-    monkeypatch.setattr(cloud.sdk, "create", create)
+    monkeypatch.setattr(docker_sandbox, "initialize", first_bootstrap)
     first = enqueue_bash(box, "init")
     second = enqueue_bash(box, "retry")
     assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
     assert box.job(first)["state"] == "failed"
     sandbox_id = binding(store, box.ctx.session_id)
     assert run_worker(Store(store.path), tools=sandbox_tool.TOOLS, once=True)
-    assert box.job(second)["state"] == "done" and len(cloud.creates) == 1
-    assert cloud.connects[0][0] == sandbox_id
+    assert box.job(second)["state"] == "done" and len(local.creates) == 1
+    assert local.instances[sandbox_id].bootstrap_count == 1
 
 
-def test_cancel_waits_for_remote_exit_and_keeps_workspace(tmp_path, cloud):
+def test_cancel_waits_for_guest_exit_and_keeps_workspace(tmp_path, local):
     store = Store(tmp_path / "db")
     box = toolbox(store)
     enqueue_bash(box, "warm")
     assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
     sandbox_id = binding(store, box.ctx.session_id)
-    sandbox = cloud.instances[sandbox_id]
+    sandbox = local.instances[sandbox_id]
     started, can_finish = threading.Event(), threading.Event()
 
     def write_and_wait(payload):
@@ -359,10 +360,10 @@ def test_cancel_waits_for_remote_exit_and_keeps_workspace(tmp_path, cloud):
     assert box.job(slow)["state"] == "failed" and box.job(slow)["error"] == "取消测试"
     assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
     assert box.job(later)["progress"]["sandbox_id"] == sandbox_id and box.job(later)["state"] == "done"
-    assert len(cloud.creates) == 1
+    assert len(local.creates) == 1
 
 
-def test_uncertain_bash_blocks_reads_only_in_its_workspace(tmp_path, cloud):
+def test_uncertain_bash_blocks_reads_only_in_its_workspace(tmp_path, local):
     store = Store(tmp_path / "db")
     box = toolbox(store)
     enqueue_bash(box, "warm")
@@ -370,10 +371,10 @@ def test_uncertain_bash_blocks_reads_only_in_its_workspace(tmp_path, cloud):
     sandbox_id = binding(store, box.ctx.session_id)
 
     def lost_stream(payload):
-        cloud.instances[sandbox_id].disk["/workspace/partial.txt"] = b"effect already exists"
+        local.instances[sandbox_id].disk["/workspace/partial.txt"] = b"effect already exists"
         raise ConnectionError("stream lost")
 
-    cloud.instances[sandbox_id].execute = lost_stream
+    local.instances[sandbox_id].execute = lost_stream
     uncertain = enqueue_bash(box, "uncertain")
     assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
     job = box.job(uncertain)
@@ -386,32 +387,32 @@ def test_uncertain_bash_blocks_reads_only_in_its_workspace(tmp_path, cloud):
     other_job = enqueue_bash(other)
     assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
     assert other.job(other_job)["state"] == "done"
-    # 人工确认远端作业已结束后，是该远端磁盘上的实际文件决定读取结果。
+    # 人工确认虚拟机内的作业已结束后，读取结果以虚拟机磁盘上的实际文件为准。
     store.resolve(box.ctx.id, "uncertain", {"stdout": "已确认"})
     assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
     restored = claim_box(store)
     assert restored.execute("read", "read", Read(file_path="partial.txt"))["text"] == "1: effect already exists"
 
 
-def test_read_errors_do_not_use_local_business_files(tmp_path, cloud):
+def test_read_errors_do_not_use_local_business_files(tmp_path, local):
     store = Store(tmp_path / "db")
     box = toolbox(store)
     sid = box.ctx.session_id
     (box.directory / "sample.txt").write_text("旧本机副本", encoding="utf-8")
     box, missing = run_file_tool(store, box, "missing", "read", Read(file_path="sample.txt"))
     assert missing == {"error": "工作区文件不存在"}
-    sandbox = cloud.instances[binding(store, sid)]
+    sandbox = local.instances[binding(store, sid)]
     sandbox.disk["/workspace/bad.png"] = b"not an image"
     _, invalid = run_file_tool(store, box, "invalid", "read_image", ReadImage(file_path="bad.png"))
     assert invalid["error"]
 
 
-def test_missing_credentials_returns_actionable_tool_error(tmp_path, monkeypatch):
-    monkeypatch.delenv("E2B_API_KEY", raising=False)
+def test_missing_sbx_returns_actionable_tool_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(docker_sandbox.shutil, "which", lambda _: None)
     store = Store(tmp_path / "db")
     box = toolbox(store)
     _, result = run_file_tool(store, box, "read", "read", Read(file_path="a.txt"))
-    assert "E2B_API_KEY" in result["error"]
+    assert "未找到 Docker Sandboxes" in result["error"]
 
 
 def test_guest_rejects_escape_and_caps_files(tmp_path, monkeypatch):
@@ -439,36 +440,49 @@ def test_guest_keeps_bounded_unicode_tail():
     assert tail.decode("utf-8", errors="replace")[-sandbox_guest.OUTPUT_CHARS:] == output[-sandbox_guest.OUTPUT_CHARS:]
 
 
-def test_only_tool_processes_receive_sandbox_credentials(monkeypatch):
-    from superagent_runtime import supervisor
+def test_cli_keeps_payload_and_credentials_out_of_command_line(monkeypatch):
+    """Windows 上超长中文输入不进入命令行。宿主密钥和监督器的 stdin 也不能传入客体。"""
+    payload = ("文件名" * 15000).encode() + b"\0\xff"
+    monkeypatch.setattr(docker_sandbox, "require_sbx", lambda: "sbx")
+    for key in ("GITHUB_TOKEN", "GH_TOKEN", "FEISHU_APP_SECRET", "DEEPSEEK_API_KEY", "MEMORY_EMBEDDING_API_KEY"):
+        monkeypatch.setenv(key, "private")
 
-    slots = demo_slots("example.db", 8000, 10, feishu=True)
-    received = {}
-    monkeypatch.setenv("E2B_API_KEY", "fixture")
+    def run(command, **options):
+        assert command[:3] == ["sbx", "--no-input", "exec"]
+        assert not options.get("shell") and len(" ".join(command)) < 1024
+        assert "private" not in options["env"].values()
+        assert options["input"] == payload and options["timeout"] == 90
+        return SimpleNamespace(returncode=0, stdout=payload)
 
-    def launch(command, **kwargs):
-        slot = next(slot for slot in slots if slot.command is command)
-        received[slot.name] = "E2B_API_KEY" in kwargs["env"]
-        return SimpleNamespace(stdin=io.BytesIO(), pid=1, wait=lambda timeout: 0)
-
-    def stop_after_start(_delay):
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(supervisor.subprocess, "Popen", launch)
-    monkeypatch.setattr(supervisor.time, "sleep", stop_after_start)
-    with pytest.raises(KeyboardInterrupt):
-        supervisor.supervise(slots)
-    assert set(received) == {s.name for s in slots}
-    assert {name for name, has_key in received.items() if has_key} == {"tool-1", "tool-2"}
+    monkeypatch.setattr(docker_sandbox.subprocess, "run", run)
+    assert docker_sandbox.execute("example", "cat", data=payload, timeout=90) == payload
 
 
-@pytest.mark.skipif(os.getenv("SUPERAGENT_TEST_E2B") != "1", reason="真实 E2B 联调需显式开启")
-def test_live_workspace_files_survive_pause_and_resumed_tools(tmp_path, track_live_workspace):
-    from dotenv import load_dotenv
-    from e2b import Sandbox
+@pytest.mark.parametrize("reason", ["credentials", "policy"])
+def test_unsafe_configuration_fails_before_execution(tmp_path, local, reason):
+    """缺少隐式拒绝或发现可注入的令牌时，不能交付任何用户输入。"""
+    if reason == "credentials":
+        local.secrets = b"github\n"
+    else:
+        local.rules.pop(0)
+    store = Store(tmp_path / "db")
+    box = toolbox(store)
+    job = enqueue_bash(box)
+    assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
+    assert box.job(job)["state"] == "failed"
+    assert not next(iter(local.instances.values())).commands_run
 
-    load_dotenv()
-    sandbox_tool.require_e2b_key()
+
+def test_network_rechecks_new_hosts_and_avoids_duplicate_denials(local):
+    """已覆盖 TCP/UDP 的域名无需重复修改，新增的非 GitHub 例外会被阻断。"""
+    local.rules.append({"id": "deny-pypi", "decision": "deny", "status": "active",
+                        "actions": ["net:connect:tcp", "net:connect:udp"], "resources": ["pypi.org:443"]})
+    docker_sandbox.restrict_network("test")
+    assert local.denied == [("test", "example.com:443")]
+
+
+@pytest.mark.skipif(os.getenv("SUPERAGENT_TEST_SBX") != "1", reason="真实本地 sbx 联调需显式开启")
+def test_live_workspace_files_survive_stop_and_resumed_tools(tmp_path, track_live_workspace):
     store = Store(tmp_path / "db")
     track_live_workspace(store.path)
     box = toolbox(store)
@@ -477,14 +491,78 @@ def test_live_workspace_files_survive_pause_and_resumed_tools(tmp_path, track_li
     command = f"printf 'first\nsecond\n' > report.txt; printf %s {encoded} | base64 -d > figure.png; id -u"
     job = enqueue_bash(box, command=command)
     assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
-    written = box.execute("output", "job_output", JobID(job_id=job))
+    written = box.execute("output", "job_output", JobOutput(job_id=job))
     assert written["state"] == "done", written
     assert written["result"]["exit_code"] == 0 and int(written["result"]["stdout"].strip()) > 0
     sandbox_id = binding(store, sid)
-    assert Sandbox.pause(sandbox_id, request_timeout=30)
+    docker_sandbox.sbx("stop", sandbox_id, timeout=90)
     box, report = run_file_tool(store, box, "text", "read", Read(file_path="report.txt"))
     box, figure = run_file_tool(store, box, "figure", "read_image", ReadImage(file_path="figure.png"))
     assert report["text"] == "1: first\n2: second"
     assert (figure["width"], figure["height"]) == (20, 10)
     assert binding(store, sid) == sandbox_id
     assert not (box.directory / "report.txt").exists()
+
+
+@pytest.mark.skipif(os.getenv("SUPERAGENT_TEST_SBX") != "1", reason="真实本地 sbx 联调需显式开启")
+def test_live_cancel_does_not_remove_files_or_expose_credentials(tmp_path, track_live_workspace):
+    """观察到文件落盘才发停止信号，避免仅测试到排队取消。"""
+    store = Store(tmp_path / "db")
+    track_live_workspace(store.path)
+    box = toolbox(store)
+    command = 'test -z "$GH_TOKEN$GITHUB_TOKEN$DEEPSEEK_API_KEY" && printf ready > marker && sleep 90'
+    job = enqueue_bash(box, command=command)
+    thread = threading.Thread(target=run_worker, args=(store,), kwargs={"tools": sandbox_tool.TOOLS, "once": True})
+    thread.start()
+    try:
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline and thread.is_alive():
+            progress = box.job(job).get("progress", {})
+            if progress.get("phase") == "running":
+                name = progress["sandbox_id"]
+                if docker_sandbox.execute(name, "/bin/sh", "-c", "test -f marker && cat marker || :") == b"ready":
+                    break
+            time.sleep(0.3)
+        else:
+            pytest.fail("沙箱未确认开始执行")
+        box.execute("cancel", "job_kill", JobKill(job_id=job, reason="测试取消"))
+    finally:
+        thread.join(30)
+    assert not thread.is_alive()
+    assert box.job(job)["state"] == "failed" and box.job(job)["error"] == "测试取消"
+    assert docker_sandbox.execute(name, "cat", "marker") == b"ready"
+    # 核对本机实际策略，无需依赖第三方站点是否在线。
+    for host, allowed in (("github.com", True), ("api.github.com", True), ("raw.githubusercontent.com", True),
+                          ("pypi.org", False), ("example.com", False)):
+        # 与业务执行不同，policy check 明确拒绝时会返回 1。还要核对 JSON 以排除 CLI 故障。
+        check = subprocess.run([docker_sandbox.require_sbx(), "--no-input", "policy", "check", "network",
+                                "--sandbox", name, "--json", host], capture_output=True, timeout=30)
+        assert check.returncode == (0 if allowed else 1)
+        assert json.loads(check.stdout)["allowed"] is allowed
+
+
+@pytest.mark.skipif(os.getenv("SUPERAGENT_TEST_SBX") != "1", reason="需要本机开发模板")
+def test_live_base_toolchains(tmp_path, track_live_workspace):
+    """通过真实 Job 检查普通用户的 PATH、Python 依赖和编译执行，避免只验证构建机的 root。"""
+    store = Store(tmp_path / "db")
+    track_live_workspace(store.path)
+    box = toolbox(store)
+    command = r"""set -eo pipefail
+test "$(id -u)" != 0
+python -c 'import sys,requests,fastapi,uvicorn;print(sys.version);assert sys.version_info[:2]==(3,12)'
+python3 -c 'import pytest'
+pip --version
+printf 'def test_env():\n    assert 1+1 == 2\n' > test_env.py
+pytest -q
+node --version; npm -v; pnpm --version; tsc -v
+echo 'const x: number = 42; console.log(x)' > test.ts
+tsc test.ts; node test.js
+echo 'int main(){return 0;}' > hello.cpp
+g++ hello.cpp -o hello; ./hello
+gcc --version | head -1; cmake --version | head -1
+echo PASS"""
+    job = enqueue_bash(box, command=command)
+    assert run_worker(store, tools=sandbox_tool.TOOLS, once=True)
+    result = box.job(job)
+    assert result["state"] == "done", result
+    assert result["result"]["exit_code"] == 0 and result["result"]["stdout"].endswith("PASS\n"), result

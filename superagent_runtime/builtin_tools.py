@@ -1,4 +1,4 @@
-"""基础工具的参数和回执。业务文件与 Bash 共用 Session 的远端 Workspace。"""
+"""基础工具的参数和回执。业务文件与 Bash 共用 当前 Session 的沙箱工作区。"""
 
 import base64
 import io
@@ -22,12 +22,12 @@ def workspace_path(value):
     path = PurePosixPath(value)
     if (not value or "\x00" in value or ".." in path.parts
             or path.is_absolute() and not path.is_relative_to("/workspace")):
-        raise ValueError("路径必须位于当前 E2B 工作区")
+        raise ValueError("路径必须位于当前沙箱工作区")
     return path.as_posix()
 
 
 def page_text(content, file_path, offset, column, limit):
-    """对远端文本和本机归档使用同一分页协议，保留长行的列游标。"""
+    """对沙箱内的文本和本机归档使用同一分页协议，保留长行的列游标。"""
     if len(content) > TEXT_BYTES:
         raise ValueError("文本文件上限为 2 MiB")
     lines = content.decode("utf-8", errors="replace").splitlines()
@@ -53,7 +53,7 @@ def page_text(content, file_path, offset, column, limit):
 
 
 def format_image(content, file_path):
-    """把远端图片字节转换为可发送给模型的图像，保留原图尺寸。"""
+    """把沙箱内的图片字节转换为可发送给模型的图像，保留原图尺寸。"""
     if len(content) > IMAGE_BYTES:
         raise ValueError("图片文件上限为 16 MiB")
     with Image.open(io.BytesIO(content)) as original:
@@ -166,7 +166,7 @@ class Builtins:
                 if changed:
                     # 尚未认领的作业终止在排队阶段，沿用排队时的代次。
                     self.ctx.store.observe_job(db, args.job_id, "stopped", attempt=changed["epoch"] - 1)
-                # 运行中的 Bash 继续占队首，由工具进程确认远端子进程停止后再结算。
+                # 运行中的 Bash 继续占队首，由工具进程确认沙箱内的子进程停止后再结算。
                 db.execute("UPDATE jobs SET error=? WHERE id=? AND name='bash' AND state='running' AND error IS NULL",
                            (reason, args.job_id))
             return self.job(args.job_id)
@@ -186,10 +186,10 @@ class Builtins:
 
 TOOLS = {
     "skill": (Skill, "加载技能完整说明，可用技能 workspace。"),
-    "read": (Read, "读取当前 E2B Workspace 中的 UTF-8 文件，按行分页，返回行号。"),
-    "read_image": (ReadImage, "读取当前 E2B Workspace 中的图片，返回尺寸与模型可见图片。"),
+    "read": (Read, "读取当前 Docker Sandboxes 工作区中的 UTF-8 文件，按行分页，返回行号。"),
+    "read_image": (ReadImage, "读取当前 Docker Sandboxes 工作区中的图片，返回尺寸与模型可见图片。"),
     "read_archive": (Read, "按系统提供的归档相对路径分页读取当前 Session 的对话或工具原文。"),
-    "bash": (Bash, "在 E2B Linux 沙箱执行 bash，同一 Session 的命令按序提交。默认在本轮等待结果。"),
+    "bash": (Bash, "在本地 Docker Sandboxes 虚拟机内执行 bash，同一 Session 的命令按序提交。仅可匿名访问 GitHub HTTPS，默认在本轮等待结果。"),
     "job_list": (Empty, "列出当前 Session 的前台与后台工具作业。"),
     "job_output": (JobOutput, "读取本 Session 的 Job 输出、状态与错误，可等待至多五秒。"),
     "job_kill": (JobKill, "取消当前 Session 的 Bash Job。运行中的 Job 停止后结算，工作区文件保留。"),

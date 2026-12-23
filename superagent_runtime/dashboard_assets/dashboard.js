@@ -1,15 +1,20 @@
-import { badge, card, cards, element, lane, link, node, request, stateLabels } from "./components.js";
+import { badge, card, cards, element, lane, link, node, request, stateLabels } from "./components.js?v=pause";
 import { memoryPage, renderMemory } from "./memory.js";
+import { repositoryPage } from "./repositories.js?v=6";
 import { githubAccount } from "./github.js";
 import { modelSettings } from "./model_settings.js";
+import { renderSystemPrompt, systemPromptPage } from "./system_prompt.js";
 
 const stepLabels = { routing: "Router", model: "Worker 模型", tool: "Worker 工具" };
 const roles = { router: "Router", worker: "Worker", dream: "Dream" };
 const pages = {
+  repositories: ["仓库管理", "为飞书私聊或群聊绑定 GitHub 仓库，可选填验收命令"],
   tasks: ["任务状态", "查看各会话下的任务进度与执行记录"],
   execution: ["执行环节", "查看正在处理的工作、各队列及阻塞原因"],
+  processes: ["进程状态", "查看本机进程、工作池容量和可立即执行的排队任务"],
   sessions: ["Session", "按角色查看会话、队首轮次和关联任务"],
   memory: ["Memory", "审阅长期记忆、候选及 Dream 运行记录"],
+  systemPrompt: ["System Prompt", "编辑 Worker 的固定约束，保存到项目根目录 AGENTS.md"],
 };
 const pageSize = 12;
 const { searchParams: params } = new URL(location.href);
@@ -44,14 +49,19 @@ function sessionLink(role, id) {
 }
 
 function chatLabel(type, name) {
+  if (type === "github") return "GitHub · " + name;
   const kind = type === "group" ? "群聊" : "私聊";
   return name ? `${kind} · ${name}` : kind;
 }
 
 function statusNote(task) {
+  if (task.state === "pausing") return "等待当前操作结束，后续步骤不会启动";
+  if (task.state === "paused") return "已保留进度，继续后从原轮次接着执行";
   const block = task.blocked_on;
   if (block?.kind === "review") return block.tool ? `${block.tool} 结果待核对` : "执行结果待核对";
   if (block?.kind === "job") return `等待 ${block.tool ?? "工具作业"}`;
+  // 等待飞书回答时任务已释放执行槽位。
+  if (block?.kind === "user") return "等待用户在飞书回答";
   if (block?.kind === "session") return "等待子会话";
   return task.state === "waiting" ? "等待执行结果" : "—";
 }
@@ -72,9 +82,10 @@ function table(columns, rows) {
       cell.append(item);
     }
   }
-  const wrapper = node("div", undefined, "surface table-wrap");
+  // 每轮单独持有自己的表格，更新一轮时不替换相邻的历史记录。
+  const wrapper = node("div", undefined, "table-wrap");
   wrapper.append(grid);
-  view.replaceChildren(wrapper);
+  return wrapper;
 }
 
 function selectField(id, label, options, current, onChange) {
@@ -95,6 +106,72 @@ function paginate(hasMore) {
   if (offset || hasMore) navigation.append(node("span", `第 ${Math.floor(offset / pageSize) + 1} 页`));
   if (hasMore) navigation.append(link("下一页", pageLink({ sid, offset: offset + pageSize })));
   navigation.hidden = !offset && !hasMore;
+}
+
+// 每格对应一个可用名额。启动中与等待重启的槽位已经占用名额，不能算作空闲进程。
+function poolCard(title, pool) {
+  const panel = node("section", undefined, "surface worker-pool");
+  const heading = node("div", undefined, "pool-head");
+  const capacity = node("span", undefined, "pool-capacity");
+  capacity.append(node("strong", pool.total), " / " + pool.max);
+  const label = node("h2", title);
+  // 零进程表示池正在等待事件，与监督器心跳丢失分开显示。
+  if (pool.total === 0) label.append(" ", badge(pool.queued ? "waiting" : "idle", pool.queued ? "等待启动" : "等待唤醒"));
+  heading.append(label, capacity);
+  const meter = node("div", undefined, "pool-meter");
+  meter.setAttribute("aria-hidden", "true");
+  const stats = node("div", undefined, "pool-stats");
+  const pending = pool.total - pool.busy - pool.idle;
+  for (const [key, label, count] of [["busy", "忙碌", pool.busy], ["idle", "空闲", pool.idle],
+    ["pending", "启动或重启中", pending], ["free", "", pool.max - pool.total]]) {
+    for (let i = 0; i < count; i++) meter.append(node("span", undefined, key));
+    if (!label || (key === "pending" && !count)) continue;
+    const item = node("span", label + " ", key);
+    item.append(node("strong", count));
+    stats.append(item);
+  }
+  const queued = node("span", "排队待领取 ", "pool-queue");
+  queued.append(node("strong", pool.queued));
+  stats.append(queued);
+  panel.append(heading, meter, stats);
+  return panel;
+}
+
+function showProcesses({ online, pools, processes, idle_seconds: idleSeconds }) {
+  if (!online) {
+    view.replaceChildren(node("p", "暂无有效的启动器心跳，无法确认本机进程状态。", "surface empty"));
+    return;
+  }
+  const cards = node("div", undefined, "pool-cards");
+  cards.append(poolCard("Agent Worker", pools.agent), poolCard("Tool Worker", pools.tool));
+  const policy = node("p", "任务入队后优先唤醒空闲进程，按需创建新进程。连续空闲 "
+    + idleSeconds + " 秒后自动回收，两个池都可缩至 0。", "secondary pool-policy");
+  const panel = node("section", undefined, "surface process-list");
+  const heading = node("div", undefined, "pool-head");
+  heading.append(node("h2", "进程明细"), node("span", "每 2 秒刷新", "secondary"));
+  const names = { supervisor: "进程监督器", router: "HTTP API", "router-agent": "Router", dream: "Dream", feishu: "飞书接入", "pr-watch": "GitHub PR 监听" };
+  const states = { busy: "忙碌", idle: "空闲", starting: "启动中", restarting: "等待重启", running: "运行中" };
+  const rows = processes.map((p) => {
+    const title = node("div", undefined, "process-name");
+    const name = p.name.replace(/^agent-/, "Agent Worker ").replace(/^tool-/, "Tool Worker ");
+    title.append(node("strong", names[p.name] ?? name));
+    if (p.elastic) title.append(badge("running", "按需"));
+    const state = node("div", undefined, "process-state");
+    state.append(badge(p.state, states[p.state]));
+    if (p.elastic && p.state === "idle") state.append(node("small", "已空闲 " + p.idle_for + " 秒"));
+    // 仅业务任务生成可点击的轮次链接。其他角色不暴露消息原文、命令行或环境变量。
+    let task = "—";
+    if (p.turn_id) {
+      const label = [p.tool, p.title, "轮次 #" + p.turn_id].filter(Boolean).join(" · ");
+      task = p.task_id ? link(label, "/dashboard?task=" + encodeURIComponent(p.task_id) + "&turn=" + p.turn_id) : label;
+    }
+    const seconds = p.uptime;
+    const uptime = seconds == null ? "—" : [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+      .map((part) => String(part).padStart(2, "0")).join(":");
+    return [title, node("span", p.pid ?? "—", "mono"), state, task, node("span", uptime, "mono")];
+  });
+  panel.append(heading, table(["进程", "PID", "状态", "当前任务", "运行时长"], rows));
+  view.replaceChildren(cards, policy, panel);
 }
 
 function showBoard({ columns, has_more: more }) {
@@ -124,13 +201,172 @@ function duration(ms) {
   return `${Math.floor(ms / 60000)} 分 ${Math.floor(ms % 60000 / 1000)} 秒`;
 }
 
-function showDetail({ task, turns, selected_turn: turn, steps, github_delivery: delivery }) {
+function resumeButton(task, turn, epoch) {
+  // 用所见任务、轮次和认领代次提交，避免双击或旧标签页把下一次失败也自动重试。
+  const button = node("button", "从失败的模型步骤续跑", "primary");
+  button.type = "button";
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    button.textContent = "正在重新排队…";
+    try {
+      await request(`/api/dashboard/tasks/${encodeURIComponent(task.task_id)}/turns/${turn}/resume?epoch=${epoch}`, {});
+      button.textContent = "已提交续跑";
+    } catch (error) {
+      button.disabled = false;
+      button.textContent = "重新提交续跑";
+      button.nextElementSibling.textContent = error.message;
+    }
+    // 服务器复用原 ID，直接刷新当前详情页，保留此前的失败记录供对照。
+    await refresh(true);
+  });
+  return button;
+}
+
+function showDetail(data) {
+  const { task, turns, selected_turn: turn } = data;
   element("page-title").textContent = task.title ?? "未命名任务";
   const meta = element("task-meta");
   meta.replaceChildren(badge(task.state), node("span", chatLabel(task.chat_type, task.chat_name)));
   const reason = statusNote(task);
   if (reason !== "—") meta.append(node("span", reason));
-  if (delivery) {
+  // 按钮随任务详情轮询刷新，允许用户在当前操作结束前撤销暂停。
+  const paused = ["paused", "pausing"].includes(task.state);
+  if (task.can_pause || paused) {
+    const button = node("button", paused ? "继续任务" : "暂停任务", "primary");
+    button.type = "button";
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        const action = paused ? "continue" : "pause";
+        await request(`/api/dashboard/tasks/${encodeURIComponent(task.task_id)}/${action}`, {});
+      } catch (error) {
+        window.alert(error.message);
+      }
+      await refresh(true);
+    });
+    meta.append(button);
+  }
+  meta.hidden = false;
+
+  // 后端返回本任务全部轮次（新到旧）及一轮完整时间线。序号按任务内顺序计算，
+  // 全局 ID 只用于查询和链接，不能用 ID 的差值推算中间缺了多少轮。
+  const initial = !view.classList.contains("turn-history");
+  if (initial) {
+    view.classList.add("turn-history");
+    view.replaceChildren();
+  }
+  toolbar.replaceChildren(node("h2", "执行历史"), node("span", `共 ${turns.length} 轮`, "count"));
+  if (!turns.length) {
+    view.replaceChildren(node("p", "当前任务还没有执行轮次。", "empty"));
+    return;
+  }
+  view.querySelector(":scope > .empty")?.remove();
+  if (turns.length > 1) {
+    const failures = turns.filter((item) => item.state === "failed").length;
+    if (failures) toolbar.append(node("span", `${failures} 轮失败`, "secondary"));
+    const collapse = node("button", "全部收起", "collapse-turns");
+    collapse.type = "button";
+    collapse.addEventListener("click", () => {
+      for (const group of view.querySelectorAll("details[open]")) group.open = false;
+    });
+    toolbar.append(collapse);
+  }
+
+  // 从早到晚插入到列表头部。后续轮询复用原来的 details 元素，保留独立的展开状态和键盘焦点。
+  for (let index = turns.length - 1; index >= 0; index--) {
+    const { turn_id: id, state } = turns[index];
+    let group = element(`turn-${id}`);
+    if (!group) {
+      group = makeTurnGroup(id, turns.length - index);
+      view.prepend(group);
+      group.open = id === turn && (initial || !selectedTurn);
+    }
+    const current = task.current_turn === id ? "当前" : index === 0 ? "最新" : "";
+    group.querySelector(".turn-position").textContent = turns.length > 1 ? current : "";
+    if (group.dataset.state !== state) {
+      group.dataset.state = state;
+      group.querySelector(".badge").replaceWith(badge(state));
+    }
+    // 轮次可能已经结束，但后台工具还会继续结算。状态改变后让已展开的记录补取真实结果，
+    // 折叠的记录等再次展开时再取，避免在列表轮询时反复加载所有历史步骤。
+    const pending = JSON.stringify(task.background_jobs.filter((job) => job.turn_id === id));
+    if (group.dataset.pending !== pending) {
+      group.dataset.pending = pending;
+      delete group.dataset.loaded;
+    }
+    if (id === turn) {
+      showTurn(group, data);
+    } else if (group.open && group.dataset.loaded !== state) {
+      // 队首切到下一轮时，上一轮可能刚刚从运行中变为已完成，补读一次最终结果。
+      loadTurn(group, id);
+    }
+  }
+  if (initial && selectedTurn) {
+    // 指定轮次的链接首次打开时定位到该行。之后仍轮询任务队首，保持历史展开且不反复滚动。
+    if (turn !== turns[0].turn_id) element(`turn-${turn}`).scrollIntoView({ block: "start" });
+    query.delete("turn");
+  }
+}
+
+function makeTurnGroup(id, ordinal) {
+  const group = node("details", undefined, "turn-group");
+  group.id = `turn-${id}`;
+  const header = node("summary");
+  header.append(node("strong", `第 ${ordinal} 轮`), node("span", "", "turn-position"),
+    node("span", "", "badge"), node("span", "", "turn-count secondary"),
+    node("span", `全局 ID ${id}`, "turn-id secondary"));
+  const body = node("div", undefined, "turn-body");
+  group.append(header, body);
+  group.addEventListener("toggle", () => {
+    // 同一任务可能有上百轮。用户展开哪一轮才取哪一轮的步骤，已完成的轮次折叠再展开可直接复用。
+    if (group.open && group.dataset.loaded !== group.dataset.state) loadTurn(group, id);
+  });
+  return group;
+}
+
+async function loadTurn(group, id) {
+  if (group.dataset.loading) return;
+  group.dataset.loading = "true";
+  const body = group.querySelector(".turn-body");
+  if (!body.childElementCount) body.textContent = "正在读取本轮步骤…";
+  try {
+    const data = await request(`/api/dashboard/tasks/${encodeURIComponent(taskId)}?turn=${id}`);
+    // 如果在历史请求途中主轮询已经更新了这行，丢弃迟到的结果，避免把新状态覆盖回去。
+    if (group.dataset.loading && data.selected_turn === id) showTurn(group, data);
+  } catch (error) {
+    if (group.dataset.loading) {
+      const retry = node("button", "重新加载本轮");
+      retry.type = "button";
+      retry.addEventListener("click", () => loadTurn(group, id));
+      body.replaceChildren(node("span", error.message, "secondary"), retry);
+    }
+  } finally {
+    delete group.dataset.loading;
+  }
+}
+
+function showTurn(group, { task, turns, selected_turn: turn, steps, github_delivery: delivery, resume_epoch: epoch }) {
+  // 恢复按钮和 GitHub 发布状态必须紧跟对应轮次，不能错误地挂在另一个已展开的历史记录上。
+  delete group.dataset.loading;
+  group.dataset.loaded = turns.find((item) => item.turn_id === turn).state;
+  group.querySelector(".turn-count").textContent = `${steps.length} 个步骤`;
+  const body = group.querySelector(".turn-body");
+  // 查看异常时继续轮询后台作业。重建表格后把键盘焦点还给同一轮筛选控件，保持阅读位置。
+  const restoreFilter = body.querySelector(".tool-filter") === document.activeElement;
+  const meta = node("div", undefined, "meta");
+  if (epoch != null) {
+    const hint = task.is_feishu ? "复用已完成步骤，结果将回复原飞书消息。" : "继续原轮次，复用已完成步骤。";
+    meta.append(resumeButton(task, turn, epoch), node("span", hint));
+  }
+  if (delivery?.pr) {
+    // 审查独立于原始派工，按实际检查的 HEAD 展示，合并始终交给维护者。
+    const repo = 'https://github.com/' + delivery.repository;
+    meta.append(link('PR #' + delivery.pr, repo + '/pull/' + delivery.pr),
+                node('span', '审查版本 ' + delivery.base_commit.slice(0, 9)));
+    for (const id of delivery.issue_numbers) meta.append(link('Issue #' + id, repo + '/issues/' + id));
+    if (delivery.outcome) meta.append(node('span', delivery.outcome));
+    if (delivery.fix) meta.append(link('修复提交', repo + '/commit/' + delivery.fix));
+  } else if (delivery) {
     // 用任务记录的固定提交和服务端结算结果展示交付，模型摘要不会生成这些标记。
     const baseline = delivery.base_commit ? ` · ${delivery.base_branch}@${delivery.base_commit.slice(0, 9)}` : "";
     meta.append(node("span", `${delivery.repository}${baseline}`));
@@ -138,36 +374,66 @@ function showDetail({ task, turns, selected_turn: turn, steps, github_delivery: 
     for (const stage of delivery.stages) {
       const exit = stage.name === "github_verify" && delivery.verify_exit_code !== null
         ? ` · 退出码 ${delivery.verify_exit_code}` : "";
-      meta.append(badge(stage.state, `${labels[stage.name]} · ${stateLabels[stage.state]}${exit}`));
+      // GitHub 交付由宿主安排，单独展示各阶段原因，不把一次验收失败挂到模型调用上。
+      const stageView = node("div", undefined, "delivery-stage");
+      stageView.append(badge(stage.state, `${labels[stage.name]} · ${stateLabels[stage.state]}${exit}`));
+      if (stage.reason) stageView.append(toolReason(stage));
+      meta.append(stageView);
     }
+    // Issue 先于 PR 落盘，部分交付时仍可查看已创建的需求。
+    if (delivery.issue_url) meta.append(link("查看需求 Issue", delivery.issue_url));
     if (delivery.pull_request_url) meta.append(link("查看 Draft PR", delivery.pull_request_url));
   }
-  meta.hidden = false;
-
-  const options = turns.map((item) => [item.turn_id, `轮次 ${item.turn_id} · ${stateLabels[item.state] ?? item.state}`]);
-  if (options.length) {
-    options.unshift(["", "当前或最近轮次"]);
-    // 每次状态变化时更新选项，避免正在用键盘选择轮次时重建控件。
-    const stamp = JSON.stringify(options);
-    if (toolbar.dataset.options !== stamp && !toolbar.contains(document.activeElement)) {
-      selectField("turn-filter", "执行轮次", options, selectedTurn ?? "", (value) => {
-        location.href = pageLink({ task: taskId, turn: value });
-      });
-      toolbar.dataset.options = stamp;
+  // 长轮次中可能夹杂少量异常，即便任务最后成功，也能直接定位这些工具调用。
+  const issues = steps.filter((step) => step.kind === "tool" && step.reason).length;
+  if (issues) {
+    const filter = node("button", undefined, "tool-filter");
+    filter.type = "button";
+    function applyFilter(active) {
+      body.classList.toggle("issues-only", active);
+      filter.setAttribute("aria-pressed", String(active));
+      filter.textContent = active ? "显示全部步骤" : `只看工具异常（${issues}）`;
     }
+    applyFilter(body.classList.contains("issues-only"));
+    filter.addEventListener("click", () => applyFilter(!body.classList.contains("issues-only")));
+    meta.append(filter);
+  } else {
+    body.classList.remove("issues-only");
   }
+  meta.append(link("本轮链接", pageLink({ task: taskId, turn }), "turn-link"));
+  body.replaceChildren(meta);
+  if (restoreFilter) body.querySelector(".tool-filter")?.focus({ preventScroll: true });
   if (!steps.length) {
-    view.textContent = turn ? "这一轮还没有可展示的步骤。" : "当前任务还没有执行轮次。";
+    body.append(node("p", "这一轮没有可展示的步骤记录。", "empty"));
     return;
   }
-  table(["环节", "步骤", "状态", "执行耗时", "排队耗时"], steps.map((step) => {
+  body.append(table(["环节", "步骤", "状态", "执行耗时", "排队耗时"], steps.map((step) => {
     const name = node("div");
     name.append(node("span", step.name, step.kind === "tool" ? "mono" : ""));
     // 只有确实多次执行的步骤显示尝试编号，复用已完成检查点时仍是一行。
     if (step.attempt !== null) name.append(node("div", `第 ${step.attempt} 次执行`, "secondary"));
+    if (step.kind === "tool" && step.reason) name.append(toolReason(step));
+    // 同一模型步骤可能包含两次 HTTP 请求，分别显示真实用量。缺失值与 0 区分。
+    for (const item of step.requests ?? []) {
+      const label = item.retry ? `重试 ${item.retry}` : "首次请求";
+      const status = [item.finish_reason, item.error].filter(Boolean).join(" · ");
+      const tokens = `输入 ${item.prompt_tokens ?? "—"} · 输出 ${item.completion_tokens ?? "—"} / ${item.max_tokens} tokens`;
+      name.append(node("div", `${label} · ${status} · ${tokens}`, "secondary"));
+    }
+    if (step.kind === "model" && step.state === "failed" && !step.requests?.length) {
+      name.append(node("div", "未记录请求停止原因", "secondary"));
+    }
     return [node("span", stepLabels[step.kind], "secondary"), name, badge(step.state),
       node("span", duration(step.duration_ms), "duration"), node("span", duration(step.queue_ms), "duration")];
-  }));
+  })));
+}
+
+function toolReason(step) {
+  // 仅渲染后端生成的安全摘要。取消、租约中断和执行结果未知都有各自的含义。
+  const label = step.state === "failed" ? "失败原因" : "状态说明";
+  const reason = node("div", `${label} · ${step.reason}`, "tool-reason");
+  reason.dataset.state = step.state;
+  return reason;
 }
 
 function showExecution({ queues, support, has_more: more }) {
@@ -178,7 +444,7 @@ function showExecution({ queues, support, has_more: more }) {
   auxiliary.append(link(`Dream 队列 ${queues.dream.total}`, sessionLink("dream"), "support-item"));
 
   const board = node("div", undefined, "board");
-  for (const [key, title, tone] of [["router", "Router 研判", "queued"], ["worker", "Worker 执行", "active"], ["tool", "工具作业", "closed"]]) {
+  for (const [key, title, tone] of [["router", "Router 队列", "queued"], ["worker", "Worker 进程", "active"], ["tool", "Tool", "closed"]]) {
     const queue = queues[key];
     const section = lane(title, queue.total, tone);
     const summary = node("div", undefined, "queue-summary");
@@ -303,7 +569,8 @@ function showCounts(counts) {
 
 // 查询参数保存当前视图、分页、筛选和定位，标准链接可直接复制或回退。
 const query = new URLSearchParams(taskId ? {} : { limit: pageSize, offset });
-const endpoints = { tasks: "board", execution: "execution", sessions: "sessions", memory: "memory" };
+const endpoints = { tasks: "board", execution: "execution", processes: "processes", sessions: "sessions",
+  memory: "memory", systemPrompt: "system-prompt" };
 let endpoint = endpoints[page];
 if (taskId) {
   endpoint = `tasks/${encodeURIComponent(taskId)}`;
@@ -330,14 +597,15 @@ if (taskId) {
   toolbar.append(filters);
 }
 element("page-title").textContent = taskId ? "任务详情" : pages[page][0];
-element("page-subtitle").textContent = taskId ? "查看每轮分派、模型和工具的执行时间线" : pages[page][1];
+element("page-subtitle").textContent = taskId ? "展开任意轮次，查看分派、模型调用和工具执行记录" : pages[page][1];
 document.querySelector(`[data-nav="${page}"]`)?.setAttribute("aria-current", "page");
 
 let lastSnapshot;
 let timer;
 let refreshing = false;
 let forceRender = false;
-const render = taskId ? showDetail : { tasks: showBoard, execution: showExecution, sessions: showSessions, memory: renderMemory }[page];
+const render = taskId ? showDetail : { tasks: showBoard, execution: showExecution, processes: showProcesses,
+  sessions: showSessions, memory: renderMemory, systemPrompt: renderSystemPrompt }[page];
 async function refresh(force = false) {
   // 轮询与手动操作共用调度。重连时保留最近一次成功的画面，写入后确保再读一次。
   clearTimeout(timer);
@@ -347,13 +615,15 @@ async function refresh(force = false) {
   const renderWithoutFocusCheck = forceRender;
   forceRender = false;
   try {
-    const countsRequest = ["execution", "sessions"].includes(page) ? Promise.resolve(null) :
+    const countsRequest = ["execution", "processes", "sessions", "systemPrompt"].includes(page) ? Promise.resolve(null) :
       request("/api/dashboard/sessions?limit=1").catch(() => null);
     const [data, sessions] = await Promise.all([request(`/api/dashboard/${endpoint}?${query}`), countsRequest]);
     showCounts(data.counts ?? sessions?.counts);
     const snapshot = JSON.stringify(data);
     // 保留用户正在键盘操作的控件和打开的证据详情，下一次刷新再更新。
-    if (lastSnapshot !== snapshot && (renderWithoutFocusCheck || !view.contains(document.activeElement))) {
+    // 轮次标题本身不会被替换，点击展开后仍可刷新；操作轮内按钮时则保留原焦点。
+    const readingTurn = taskId && document.activeElement?.matches(".turn-group > summary, .tool-filter");
+    if (lastSnapshot !== snapshot && (renderWithoutFocusCheck || readingTurn || !view.contains(document.activeElement))) {
       render(data, view);
       lastSnapshot = snapshot;
     }
@@ -381,6 +651,9 @@ async function refresh(force = false) {
 }
 
 if (page === "memory") memoryPage(toolbar, refresh);
+if (page === "systemPrompt") systemPromptPage(toolbar, refresh);
 githubAccount();
 modelSettings();
-refresh();
+// 表单由用户显式保存和刷新，避免两秒轮询覆盖编辑内容或重复消耗 GitHub 额度。
+if (page === "repositories") repositoryPage(view, connection);
+else refresh();

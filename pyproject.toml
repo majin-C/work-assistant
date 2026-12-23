@@ -8,13 +8,15 @@ version = "0.1.0"
 description = "SQLite-backed durable agent sessions and local worker processes"
 requires-python = ">=3.11"
 dependencies = [
-    "e2b>=2.61,<3",
     "fastapi>=0.115,<1",
     "filelock>=3.16,<4",
     "jsonschema>=4,<5",
     "lark-oapi>=1.6,<2",
     "openai>=1.109,<3",
     "pillow>=11,<13",
+    "legacy-doc>=0.2.1,<0.3",
+    "python-docx>=1.2,<2",
+    "pypdf>=6,<7",
     "pydantic>=2,<3",
     "python-dotenv>=1,<2",
     "regex>=2024.11.6,<2027",
@@ -27,6 +29,10 @@ readme = "README.md"
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+# 评测输出目录会生成独立示例仓库，避免把其中同名的测试文件收集到运行库回归中。
+testpaths = ["tests"]
 
 [project.scripts]
 superagent = "superagent_runtime.cli:main"

@@ -258,9 +258,9 @@ def test_text_job_recovers_after_process_dies(tmp_path, monkeypatch, crash_after
     assert [e["data"]["task_id"] for e in events if e["kind"] == "task.succeeded"] == [task]
 
 
-def test_local_segment_count_without_e2b_credentials(monkeypatch):
-    """Unicode 分行和检查点在没有沙箱凭证时也能运行。"""
-    monkeypatch.delenv("E2B_API_KEY", raising=False)
+def test_local_segment_count_without_sbx(monkeypatch):
+    """Unicode 分行和检查点在未安装 sbx时也能运行。"""
+    monkeypatch.setenv("PATH", "")
     saved = []
     job = SimpleNamespace(progress=None, checkpoint=saved.append)
     segments = ["\u3000\t", "甲\r\n\r\n乙\u2028丙"]
@@ -323,17 +323,16 @@ def test_supervisor_respawns_agent_and_shuts_down_after_parent_exit(tmp_path):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
 
-    # 使用实际的五个进程槽位。两个 Agent 的模型回调改为在首次认领时退出。
+    # 在启动前先入队。第一个按需创建的 Agent 在首次认领时退出，监督器需重建进程并接管租约。
     driver = """
 import sys
+from superagent_runtime import Store
 from superagent_runtime.supervisor import demo_slots, supervise
 db, source, port = sys.argv[1:]
-slots = demo_slots(db, int(port), 0.5)
+slots, templates = demo_slots(db, int(port), 0.5)
 agent = 'import runpy, sys; runpy.run_path(sys.argv[1])["supervisor_agent"](sys.argv[2])'
-for slot in slots:
-    if slot.name.startswith('agent-'):
-        slot.command = [sys.executable, '-c', agent, source, db]
-supervise(slots)
+templates["agent"] = [sys.executable, '-c', agent, source, db]
+supervise(Store(db), slots, templates)
 """
 
     def listening():
@@ -355,7 +354,7 @@ supervise(slots)
             )
             assert len(events) == 1
             assert events[0]["data"]["result"]["steering"][0]["message"]["message_id"] == "steer"
-            wait(lambda: log.read_text(encoding="utf-8", errors="replace").count("已启动 PID") >= 7, seconds=10)
+            wait(lambda: log.read_text(encoding="utf-8", errors="replace").count("[agent-1] 已启动 PID") >= 2, seconds=10)
             running = [e["data"]["turn_id"] for e in store.events(sid) if e["kind"] == "task.running"]
             assert running == [events[0]["data"]["turn_id"]] * 2
         finally:

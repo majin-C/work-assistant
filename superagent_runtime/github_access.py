@@ -1,4 +1,4 @@
-"""从飞书群绑定取得仓库，并在 Windows 宿主使用专用 GitHub CLI。"""
+"""从飞书会话绑定取得仓库，并在 Windows 宿主使用专用 GitHub CLI。"""
 
 import json
 import os
@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryFile
 from urllib.request import getproxies, proxy_bypass
 
+from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from .memory import atomic_write
@@ -21,10 +22,11 @@ class RepositoryBinding(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     repository: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$")
-    verify_command: str = Field(min_length=1, max_length=4000)
+    # 表单留空、只输入空白及配置省略字段统一保存为空串，任务快照仍为非空值类型。
+    verify_command: str = Field(default="", max_length=4000)
 
 
-BINDINGS = TypeAdapter(dict[str, RepositoryBinding])
+BINDINGS = TypeAdapter(dict[str, list[RepositoryBinding]])
 REPOSITORY_LINK = re.compile(
     r"https?://(?:www\.)?github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)", re.IGNORECASE
 )
@@ -32,15 +34,32 @@ COMMIT = re.compile(r"[0-9a-f]{40}")
 LOGIN = re.compile(r"(?=.{1,39}$)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")
 
 
-def repository_binding(chat_id):
-    """只读取当前环境明确授权的飞书群，配置错误与仓库未绑定分别处理。"""
-    raw = os.environ.get("SUPERAGENT_GITHUB_BINDINGS", "").strip()
-    if not raw:
-        return None
+BINDING_KEY = "SUPERAGENT_GITHUB_BINDINGS"
+
+
+def read_bindings(path):
+    """路由、验收与推送前读取最新文件。禁止展开验收命令中形如美元符号加花括号的变量。"""
+    raw = dotenv_values(path, interpolate=False).get(BINDING_KEY)
     try:
-        return BINDINGS.validate_json(raw).get(chat_id)
+        return BINDINGS.validate_json(raw) if raw else {}
     except ValidationError:
-        raise ValueError("SUPERAGENT_GITHUB_BINDINGS 格式错误，请检查飞书群绑定。") from None
+        raise ValueError("SUPERAGENT_GITHUB_BINDINGS 格式错误，请检查飞书会话绑定。") from None
+
+
+def repository_request(row, payload):
+    """Router 提示和实际派发共用入口条件，模拟消息不能获得仓库权限。"""
+    return (row["source"] == "feishu" and row["raw"] is not None
+            and (row["chat_type"] == "direct" or
+                 (row["chat_type"] == "group" and bool(payload.get("mentions_agent")))))
+
+
+def chat_repositories(chat_id, path):
+    """按 GitHub 不区分大小写的规则查找本会话授权，禁止同仓库命令相互覆盖。"""
+    bindings = read_bindings(path).get(chat_id, [])
+    indexed = {b.repository.casefold(): b for b in bindings}
+    if len(indexed) != len(bindings):
+        raise ValueError("同一会话不能重复绑定同一仓库。")
+    return indexed
 
 
 def linked_repositories(text):
@@ -172,7 +191,7 @@ class GithubAccess:
             raise GithubCommandError("GitHub 登录身份与配置的专用账号不一致。")
         repo = self.api(f"repos/{name}", "专用 GitHub 用户无法读取指定仓库。")
         if not isinstance(repo, dict) or str(repo.get("full_name", "")).casefold() != name.casefold():
-            raise GithubCommandError("GitHub 返回的仓库与飞书群绑定不一致。")
+            raise GithubCommandError("GitHub 返回的仓库与飞书会话绑定不一致。")
         if (repo.get("permissions") or {}).get("push") is not True:
             raise GithubCommandError("专用 GitHub 用户没有目标仓库的写权限。")
         branch = repo.get("default_branch")

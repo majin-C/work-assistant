@@ -4,6 +4,16 @@
 
 Router 和 Worker 共用基础工具，并分别注册协调工具。Worker 还有 `analyze_text`、`memory_stage` 和 `memory_search`。两个角色都支持主动 `compact`。
 
+## subAgent 独立测试与检查
+
+运行时在 Worker 交付前强制执行审查。开发模型无法选择跳过。首个 Bash 前和候选答复后，`review_snapshot` 通过串行工作区队列取得 Git 树，等待后台写入结算。纯对话无需创建工作区。前后版本相同且没有待修复问题时不调用审查模型。独立索引不改用户暂存区。单次差异超过 256 KiB 时拒绝本次快照，避免不完整审查。
+
+每个开发轮次从零开始累计未通过次数。前三次对比开发前版本，第四次起对比上次送审版本。增量阶段先独立生成必要验收行为、非必要调整和针对性测试清单，再把清单、需求、之前的阻塞项及新增差异交给审查上下文。审查没有独立的轮数上限。未通过时 Pi 把报告追加给原 Worker 继续修复。暂停与恢复沿用父轮次的持久步骤。
+
+完整审查开放 `read` 和 `run_tests`。增量阶段关闭文件读取工具和标记为 `inspection=true` 的检查，只开放相关测试。测试命令共享工作区，使用 Bubblewrap 只读挂载，网络隔离，临时目录可写，最长 300 秒。命令本身能读取运行测试所需的项目文件。增量范围约束审查输入，不是文件级权限隔离。
+
+审查报告包括 `approved`、`report`、`tests` 和 `test_status`。仅当审查明确同意，且执行了至少一项测试、所有测试退出码均为 0 且未超时才放行。命令成功不等于覆盖全部需求。GitHub 交付仍须验证已审查的树与冻结补丁一致，再运行管理员指定的验收命令。
+
 ## 初始模型输入与隔离
 
 Router 初始输入包含 `trigger_id`、输入状态 `input_state`、原始消息 `input`、已退回目标 `excluded_tickets`、当前聊天 `thread`、同聊天最近 30 项任务摘要 `related_tickets`、最近 5 条消息和 5 条主会话答复。群消息的 `input.group_history` 是接收时固化的最近 10 条同群消息。
@@ -25,13 +35,13 @@ Worker 初始输入包含 `ticket_id`、`trigger_id`、所属聊天 `thread`、�
 | `bash` | 必填 `description: string`、`command: string`，可选 `timeoutMs: int=300000`，1–300000、`workdir: string=null`、`run_in_background: bool=false` | `job_id`、`type`、`state`。完成后带 `result`，其中包含 `stdout`、`stderr`、`exit_code`、`timed_out`。默认入队后快速等待一秒，届时仍未结算则挂起原轮次至作业结算。显式后台模式立即返回 Job ID。命令最长 16,384 字符。 |
 | `job_list` | `{}` | `items`：当前 Session 的作业 ID、类型、状态，以及已有的结果、错误、进度。 |
 | `job_output` | `job_id: string`；`wait: bool=false`；`timeout_ms: int=5000`，0–5000 | 指定 Job 的状态、已有完整输出、错误、进度。可等待最多 5 秒。本实现读取已保存的输出，不提供 DSH 的增量输出游标。 |
-| `job_kill` | `job_id: string`，可选 `reason: string` | 已排队的后台作业可立即取消。运行中的 Bash 返回 `cancel_requested: true`，远端进程确认退出后结算。沙箱和已写入文件保留。已结束或待核对的作业保持原状态。 |
+| `job_kill` | `job_id: string`，可选 `reason: string` | 已排队的后台作业可立即取消。运行中的 Bash 返回 `cancel_requested: true`，沙箱进程确认退出后结算。沙箱和已写入文件保留。已结束或待核对的作业保持原状态。 |
 
-业务文件位于该 Session 的 E2B 沙箱 `/workspace`，模型使用相对路径或 `/workspace/...`。首个远端作业创建沙箱，SQLite 持久化绑定。后续工具进程按原 ID 连接，包括恢复已暂停的沙箱。连接失败时保留绑定并返回错误。Bash 使用非特权账户，沙箱关闭公网入站和互联网出站，凭证留在工具进程。标准输出和错误各保留最后 64,000 字符。
+业务文件位于该 Session 的本地 Docker Sandboxes 虚拟机内的 `/workspace`，模型使用相对路径或 `/workspace/...`。首个工作区作业创建沙箱，SQLite 持久化绑定。后续工具进程按原 ID 连接，已停止的沙箱由 sbx exec 自动启动。连接失败时保留绑定并返回错误。Bash 使用非特权账户，不发布宿主端口，按沙箱屏蔽 balanced 默认放行列表中除 GitHub HTTPS 以外的域名，GitHub 凭证留在宿主。标准输出和错误各保留最后 64,000 字符。
 
 同一 Session 的 `bash`、`read` 和 `read_image` 依次执行。文件工具跟随 Workspace 内的符号链接，拒绝越界目标和特殊文件。Bash 每次启动独立进程，命令结束后回收该作业用户的子进程。文件和用户目录里的安装内容留在同一沙箱，单次命令的 `cd` 和 `export` 仅在该命令中生效。
 
-Bash 结果未知时进入 `review`，暂停该 Workspace 后续远端作业。进度保留已取得的沙箱 ID 和远端进程 ID。核实原命令已经停止并检查远端文件后，用 `Store.resolve(turn, key, value)` 保存确认结果。读文件作业可在失联后重试。后台作业状态与结果保存在 Job，可用 `job_output` 查询。
+Bash 结果未知时进入 `review`，暂停该 Workspace 后续作业。进度保留已取得的本地沙箱名和作业 ID。核实原命令已经停止并检查沙箱文件后，用 `Store.resolve(turn, key, value)` 保存确认结果。读文件作业可在失联后重试。后台作业状态与结果保存在 Job，可用 `job_output` 查询。
 
 ## 主动整理上下文
 
@@ -64,18 +74,19 @@ Bash 结果未知时进入 `review`，暂停该 Workspace 后续远端作业。�
 | `orchestrator_eval_read` | `trigger_id`、`resource: message/thread/parent/root`；`offset=0` | message 返回触发消息完整记录，thread 返回所属聊天的分页输入列表，parent/root 返回直接回复或话题根的原文。 |
 | `orchestrator_eval_decide` | `trigger_id`、`decision: accept/ignore/unavailable`、`title`、`scope`、`reason` | accept/ignore 调用相应路由提交；unavailable 将等待研判的输入设为 `review`。 |
 | `orchestrator_reply` | `purpose: answer/result/attention`、`text`；可选 `trigger_id`、`ticket_id` | 保存 `message.reply` 事件，返回 `status: pending`，飞书接入负责实际发送。未提供 trigger 时使用当前输入；purpose=result 且指定任务时引用该任务首轮来源。 |
-| `orchestrator_ticket_retry` | `ticket_id` | 为该任务最新一轮的已知失败重新登记执行，返回任务和新轮次 ID。`review` 不允许用此工具跳过人工核对。 |
+| `orchestrator_ticket_retry` | `ticket_id` | 最新轮次的模型调用失败且满足续跑条件时，续跑原轮次并返回原任务和原轮次 ID。其他已知业务失败重新登记一轮。不能跳过待核对作业，也不能为暂不可续跑的模型失败另建轮次。 |
 | `orchestrator_ticket_request_status` | `ticket_id` | 返回最新执行状态，把当前待分配的状态询问交给目标任务，并保存状态备注。 |
 | `orchestrator_ticket_note` | `ticket_id`、`text`，1–1000 字 | 保存备注并送入目标任务收件箱；返回任务 ID、当前状态、登记结果。备注后续轮次以静默上下文处理。 |
 | `orchestrator_thread_unsubscribe` | `thread`，当前聊天的内部 Session ID | 解除该聊天的上下文订阅，返回 `removed`、`thread`。 |
 
-`stop` 撤销数据库执行权，Shell 工具进程检测失权后请求销毁 E2B 沙箱。已分配输入需要由 Worker 退回，之后可由 Router 重新分派。
+`stop` 撤销数据库执行权，Shell 工具进程检测失权后请求停止当前命令，保留沙箱和已写入的文件。已分配输入需要由 Worker 退回，之后可由 Router 重新分派。
 
 ## Worker 协调工具
 
+归属判断在业务模型启动前或插话边界执行。判断分支只读取当前 Session 的 Pi 轨迹和候选输入，返回 `belongs` 与 `reason`。拒绝普通跟进时，宿主保留原 `trigger_id`，登记退回原因并将当前任务加入排除集合。Router 在 `handbacks` 中读取原因。显式 `/立即` 插话仍绑定目标任务，拒绝后直接通知用户。业务模型接手后不再提供退回工具。
+
 | 工具 | 传入参数 | 返回给模型及实际动作 |
 | --- | --- | --- |
-| `orchestrator_trigger_handback` | `trigger_id`、`reason`，1–300 字 | 原输入保留 trigger ID，清除当前任务归属，将当前任务加入排除集合，重新排入 Router；返回 `queued`、`routing_turn`。当前输入退回后结束该轮；错投插话退回后原工作继续。任务首轮不能退回；当前输入已经启动工具作业时拒绝退回。 |
 | `orchestrator_report` | `state: progress/ready/blocked/failed/dropped`、`summary`，1–4000 字；可选 `human_action` | 保存 Worker 报告和任务级进度，更新任务业务状态，向 Router 主会话排入持久化通知，返回 `reported`、`notification: orchestrator`。普通报告由主会话静默消费；需要人工动作时由主会话发送问题。此业务状态不代替 Turn/Job 的执行状态。 |
 | `orchestrator_thread_follow` | `thread`、`reason`，1–300 字 | 为本任务订阅当前聊天，返回 `followed`、`thread`。此后普通群消息保存到任务备注，不因此自动唤醒 Worker。 |
 | `orchestrator_thread_unrelated` | `thread`、`reason`，1–300 字 | 解除本任务的该聊天上下文订阅，返回 `removed`、`thread`。 |

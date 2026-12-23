@@ -55,7 +55,7 @@ def test_old_quote_is_visible_to_router_and_worker(tmp_path, monkeypatch):
             return {"role": "assistant", "content": "已读取原文"}
         return {"role": "assistant", "content": "", "tool_calls": [{
             "id": "read", "type": "function", "function": {"name": "orchestrator_read",
-            "arguments": json.dumps({"resource": context["replies_to"]["read"]})}}]}
+            "arguments": json.dumps(context["replies_to"]["read"])}}]}
 
     monkeypatch.setattr(llm, "request", model)
     assert run_worker(store, router_agent.run_turn, queue="router", once=True)
@@ -78,20 +78,19 @@ def test_reference_reads_keep_chat_source_and_task_boundaries(tmp_path):
     accepted = receive(router, "question", "引用未收录的消息", mention=True,
                        meta={"parentId": "foreign", "rootId": "another-source"})
     box = claim(store, "router")
-    reference = f"trigger/{accepted['trigger_id']}"
-    assert tool(box, "parent", resource=reference + "/parent") == {
+    assert tool(box, "parent", resource="parent") == {
         "status": "unavailable", "message_id": "foreign", "message": None,
     }
-    assert tool(box, "root", resource=reference + "/root")["status"] == "unavailable"
-    assert "error" in tool(box, "foreign", resource=f"trigger/{other['trigger_id']}/message")
+    assert tool(box, "root", resource="root")["status"] == "unavailable"
+    assert "error" in tool(box, "foreign", resource="message", trigger_id=other["trigger_id"])
     value = tool(box, "assign", "orchestrator_route", decisions=[{
         "trigger_id": accepted["trigger_id"], "kind": "accept", "title": "核对引用",
     }])
     finish_turn(box.ctx, {"silent": True})
     worker = claim(store, "worker")
     assert worker.ctx.session_id == value["results"][0]["ticket_id"]
-    assert tool(worker, "own-parent", resource=reference + "/parent")["status"] == "unavailable"
-    assert "error" in tool(worker, "other-input", resource=f"trigger/{other['trigger_id']}/parent")
+    assert tool(worker, "own-parent", resource="parent")["status"] == "unavailable"
+    assert "error" in tool(worker, "other-input", resource="parent", trigger_id=other["trigger_id"])
 
 
 def test_parent_root_and_thread_are_distinct_and_paginated(tmp_path):
@@ -105,13 +104,12 @@ def test_parent_root_and_thread_are_distinct_and_paginated(tmp_path):
     accepted = receive(router, "child", "引用中间回复", mention=True, at="2026-11-27T00:02:00Z",
                        meta={"parentId": "parent", "rootId": "root", "threadId": "topic"})
     box = claim(store, "router")
-    path = f"trigger/{accepted['trigger_id']}"
     parent = tool(box, "read-parent", "orchestrator_eval_read", trigger_id=accepted["trigger_id"], resource="parent")
-    root = tool(box, "read-root", resource=path + "/root")
+    root = tool(box, "read-root", resource="root")
     assert parent["message"]["text"] == "中间回复" and root["message"]["text"] == "根消息"
     assert root["message"]["at"] == "2026-11-27T00:00:00.000+00:00"
-    first = tool(box, "page-1", resource=path + "/thread", limit=2)
-    second = tool(box, "page-2", resource=path + "/thread", limit=2, offset=first["next_offset"])
+    first = tool(box, "page-1", resource="thread", limit=2)
+    second = tool(box, "page-2", resource="thread", limit=2, offset=first["next_offset"])
     assert [m["message_id"] for m in first["messages"] + second["messages"]] == ["root", "parent", "child"]
     assert second["next_offset"] is None
     with store.connection() as db:

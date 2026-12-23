@@ -1,11 +1,13 @@
 """规则入口与持久化主会话，协调器模型通过工具提交实际路由决定。"""
 
 import json
+import re
 import time
 import uuid
 
-from .github_access import linked_repositories, repository_binding
+from .github_access import linked_repositories, chat_repositories, repository_request
 from .messages import Message, message_time, message_view, reply_context
+from .questions import answer_question, match_question
 from .store import Store, pack
 
 
@@ -22,7 +24,7 @@ class Router:
         with self.store.transaction() as db:
             return self.accept_message(db, message)
 
-    def accept_message(self, db, message, *, steer_now=False):
+    def accept_message(self, db, message, *, steer_now=False, upload=False, document_error=None):
         """同一事务接收消息。引用直接交给原任务，待研判消息进入 Router 自己的队列。"""
         # HTTP 和平台适配器共用规范化规则，省略可选字段和显式默认值可安全重投。
         message = Message.model_validate(message).model_dump(mode="json")
@@ -41,6 +43,10 @@ class Router:
 
         at = message_time(message["at"])
 
+        # 回答在常规引用分派之前处理，避免创建一个排在等待轮次后面、永远无法执行的新轮次。
+        question = None
+        if previous and previous["raw"] and message["source"] == "feishu" and not upload and not steer_now:
+            question = match_question(db, chat_sid, message)
         dream_command = not steer_now and message["text"].strip() == "/dream"
         target = message.get("reply_to_task_id")
         dream_reference = False
@@ -72,13 +78,32 @@ class Router:
         reference = reply_context(db, chat_sid, message, trigger)
         if reference:
             body["replies_to"] = reference
-        active = bool(dream_command or dream_reference or target or chat_type == "direct" or message.get("mentions_agent"))
+        # 引用只确定目标。疑似停止请求仍需 Router 研判，避免执行“不要停止”等否定表达。
+        check_stop = target and not steer_now and any(
+            word in message["text"].casefold() for word in ("停止", "取消", "终止", "停下", "别做了", "stop"))
+        if check_stop:
+            body["referenced_ticket"] = target
+        active = not upload and bool(dream_command or dream_reference or target or chat_type == "direct" or message.get("mentions_agent"))
         if previous is None:
             db.execute("INSERT INTO messages(id,source,chat_type,chat_id,message_id) VALUES(?,?,?,?,?)",
                        (trigger, message["source"], chat_type, chat_id, message["message_id"]))
         db.execute("""UPDATE messages SET sid=?,payload=?,at=?,body=?,routing_state=?,state='done'
                       WHERE id=?""", (chat_sid, pack(message), at, pack(body), "pending" if active else "observed", trigger))
-        if dream_command:
+        # 收件确认与入站去重在同一事务内。旁观群消息、HTTP 请求及内部改派均不产生回执。
+        if not question and active and not document_error and previous is not None and message["source"] == "feishu" and previous["raw"] is not None:
+            self.store.event(db, chat_sid, "message.received", {"trigger_id": trigger, "text": "消息已接收"})
+        # 文件即使是私聊或引用已有任务，也只保存供点名读取，绝不单凭上传内容发起任务。
+        if upload:
+            response = {"action": "stored"}
+            if document_error:
+                db.execute("UPDATE messages SET decision=? WHERE id=?", (pack({"document_error": document_error}), trigger))
+        elif document_error:
+            self.reject(db, trigger, document_error)
+            response = {"action": "rejected", "trigger_id": trigger}
+        elif question:
+            decision = answer_question(self, db, question, trigger, message)
+            response = {"action": "answered" if decision.get("answered") else "rejected", "trigger_id": trigger}
+        elif dream_command:
             task_sid, turn = self.store.new_dream(db, parent=chat_sid, trigger=trigger)
             decision = {"ticket_id": task_sid, "turn_id": turn, "trigger_id": trigger}
             db.execute("UPDATE messages SET routing_state='assigned',task_sid=?,decision=? WHERE id=?",
@@ -95,7 +120,7 @@ class Router:
         elif steer_now and message["text"] == "/立即":
             self.reject(db, trigger, "未插话。请在 /立即 后写上要补充的内容。")
             response = {"action": "rejected", "trigger_id": trigger}
-        elif target:
+        elif target and not check_stop:
             decision = self.assign(db, trigger, target)
             response = ({"action": "rejected", "trigger_id": trigger} if "refused" in decision else
                         {"action": "replied", "task_id": target, "trigger_id": trigger})
@@ -125,7 +150,7 @@ class Router:
         self.store.event(db, row["sid"], "message.routing", {"trigger_id": trigger})
         return turn
 
-    def assign(self, db, trigger, task_sid=None, *, title=None, scope=None, repository_task=False):
+    def assign(self, db, trigger, task_sid=None, *, title=None, scope=None, repository_task=False, repository=None):
         """路由结果与原消息进入 Worker 收件箱一起提交，重复决定复用已有目标。"""
         row = db.execute("SELECT * FROM messages WHERE id=? AND direction='in'", (trigger,)).fetchone()
         if row is None:
@@ -140,19 +165,61 @@ class Router:
         steer_now = body.get("steer_now", False)
         feishu = row["source"] == "feishu" and row["raw"] is not None
         binding = None
+        # 只对已授权会话的新请求推断仓库。模型已归纳的修复目标能补足“按刚才说的办”等省略句。
+        payload = json.loads(row["payload"])
+        repository_task = repository_task or bool(repository)
+        request_text = "\n".join([payload["text"], *(a["answer"] for a in body.get("clarifications", []))])
+        eligible = repository_request(row, payload) and not task_sid
+        if eligible:
+            # 只看用户原话、回答和任务目标，不能把机器人问题中的选项当成用户授权。
+            goal = " ".join((request_text, title or "", scope or ""))
+            standalone = re.search(r"仅解释|只分析|不(?:要|用|需要)?(?:修改|改动|改|提交)|只读|仅讨论|只给方案", request_text)
+            example = re.search(r"示例|伪代码|如何修复|怎么修复|修复建议|修复方案|独立脚本", goal)
+            change = re.search(
+                r"修复|修好|重构|改代码|修改.{0,10}(?:项目|仓库|代码|接口|功能)|"
+                r"(?:开发|新增|实现).{0,15}(?:功能|接口|模块)|\b(?:fix|refactor)\b", goal, re.I)
+            if standalone:
+                repository_task = False
+            elif not repository_task and change and not example:
+                try:
+                    repository_task = bool(chat_repositories(row["chat_id"], self.store.env_file))
+                except ValueError as exc:
+                    return self.reject(db, trigger, str(exc))
         if repository_task:
             # 模型只负责识别改码意图，可信原消息和部署绑定决定是否能访问仓库。
-            payload = json.loads(row["payload"])
-            if task_sid or not feishu or row["chat_type"] != "group" or not payload["mentions_agent"]:
-                return self.reject(db, trigger, "仓库改码需要在已绑定的飞书群中 @ 机器人发起新任务。")
+            if not eligible:
+                return self.reject(db, trigger, "仓库改码请通过已绑定的飞书私聊或群内 @机器人发起新任务。")
             try:
-                binding = repository_binding(row["chat_id"])
+                allowed = chat_repositories(row["chat_id"], self.store.env_file)
             except ValueError as exc:
                 return self.reject(db, trigger, str(exc))
-            if binding is None:
-                return self.reject(db, trigger, "这个飞书群尚未绑定 GitHub 仓库。")
-            if linked_repositories(payload["text"]) - {binding.repository.casefold()}:
-                return self.reject(db, trigger, "消息中的 GitHub 仓库和当前群的授权绑定不一致。")
+            if not allowed:
+                return self.reject(db, trigger, "这个飞书会话尚未绑定 GitHub 仓库。")
+            # 明确指定的仓库优先于模型推断。链接与用户回答都不能扩大授权范围。
+            links = linked_repositories(request_text)
+            if links - allowed.keys():
+                return self.reject(db, trigger, "消息中的 GitHub 仓库和当前会话的授权绑定不一致。")
+            selected = None
+            for part in [payload["text"], *(a["answer"] for a in body.get("clarifications", []))]:
+                named = {name for name in allowed if re.search(
+                    r"(?<![a-z0-9_.-])" + re.escape(name) + r"(?![a-z0-9_.-])", part.casefold())}
+                named.update(linked_repositories(part))
+                if named:
+                    selected = next(iter(named)) if len(named) == 1 else ""
+            if selected is None:
+                # 澄清时如果选中的仓库已解绑，不能静默把用户的回答改派到剩余仓库。
+                for answer in body.get("clarifications", []):
+                    value = answer["answer"].strip()
+                    if re.fullmatch(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+", value):
+                        selected = value.casefold()
+                if selected is None:
+                    selected = repository.casefold() if repository else next(iter(allowed)) if len(allowed) == 1 else ""
+            if selected and selected not in allowed:
+                return self.reject(db, trigger, "目标仓库未在本会话授权，请核对仓库名。")
+            if not selected:
+                # 模型漏填目标时由工具箱继续调用 ask_user。此时尚未创建任何 Worker 或工作区。
+                return {"choose_repository": [item.repository for item in allowed.values()]}
+            binding = allowed[selected]
         delivery = "steer"
         if task_sid:
             task = db.execute("""SELECT s.state,s.title,a.archived_at FROM sessions s
@@ -198,8 +265,17 @@ class Router:
         decision = {"ticket_id": task_sid, "turn_id": turn, "trigger_id": trigger}
         db.execute("UPDATE messages SET routing_state='assigned',task_sid=?,decision=? WHERE id=?", (task_sid, pack(decision), trigger))
         self._record_assignment(db, row["sid"], decision, row["router_turn"], body.get("received_ns"))
-        # 分派状态写入看板事件，飞书回执在任务轮次结算后发送。
+        # 分派仅表示已投递。Worker 通过归属判断后才确认开启。
         return decision
+
+    def started(self, db, task_sid, trigger):
+        """在 Worker 接收检查点中登记回执，内部消息及已经转交的请求不能冒领。"""
+        row = db.execute("""SELECT sid FROM messages WHERE id=? AND task_sid=? AND routing_state='assigned'
+                            AND source='feishu' AND raw IS NOT NULL""", (trigger, task_sid)).fetchone()
+        # 明确失败后重新创建的执行轮次也可能复用原 trigger，收件和开启均按用户请求去重。
+        if row and not db.execute("""SELECT 1 FROM events WHERE sid=? AND kind='message.started'
+                                     AND json_extract(body,'$.trigger_id')=?""", (row["sid"], trigger)).fetchone():
+            self.store.event(db, row["sid"], "message.started", {"trigger_id": trigger, "text": "任务已开启"})
 
     def reject(self, db, trigger, text):
         """记录未安排执行的结果，并在同一事务内登记给原消息的回复。"""

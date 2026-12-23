@@ -44,6 +44,35 @@ def open_task(store, router, mid, text):
     return worker
 
 
+def test_role_scoped_read(tmp_path):
+    """Worker 无需组装路径或传任务编号，limit=1 也能读到完整需求。"""
+    store = Store(tmp_path / "db")
+    router = Router(store)
+    worker = open_task(store, router, "om_a", "检查登录接口")
+    receive(router, "om_b", "查看进展")
+    main = claim_box(store, "router")
+    name = "orchestrator_read"
+    # 从实际发送给模型的参数规范检查角色差异，避免只在执行时拒绝。
+    def fields(box):
+        return next(t["function"]["parameters"]["properties"] for t in box.schemas()
+                    if t["function"]["name"] == name)
+
+    assert "ticket_id" not in fields(worker)
+    for key in ("tickets", "chat_history"):
+        assert key in fields(main)["resource"]["enum"] and key not in fields(worker)["resource"]["enum"]
+        assert "error" in invoke(worker, key, name, resource=key)
+    for i, invalid in enumerate(("/header", "thread/abc", "tasks", "file.txt")):
+        assert "error" in invoke(worker, f"bad{i}", name, resource=invalid)
+    assert "error" in invoke(worker, "platform", name, resource="parent", trigger_id="om_a")
+    assert invoke(worker, "current", name, resource="message")["message"]["message_id"] == "om_a"
+    assert invoke(worker, "read", name, resource="assignment", limit=1)["input"]["message"]["text"] == "检查登录接口"
+    sid = invoke(main, "list", name, resource="tickets")["items"][0]["ticket_id"]
+    assert invoke(main, "detail", name, resource="ticket", ticket_id=sid)["original_request"]["message"]["text"] == "检查登录接口"
+    assert "error" in invoke(main, "missing", name, resource="ticket")
+    page = invoke(main, "history", name, resource="chat_history", limit=1)
+    assert len(page["items"]) == 1 and page["next_offset"] == 1
+
+
 def test_subscribed_group_context_stays_with_followers_and_stops_on_unsubscribe(tmp_path):
     store = Store(tmp_path / "db")
     router = Router(store)
@@ -69,7 +98,7 @@ def test_subscribed_group_context_stays_with_followers_and_stops_on_unsubscribe(
     assert invoke(main, "unsubscribe", "orchestrator_thread_unsubscribe", thread=thread)["removed"]
     receive(router, "last-note", "解除后的消息", mention=False)
     for box, expected in ((first, ["群内记录"]), (second, ["群内记录", "仅第二个任务可见"])):
-        details = invoke(box, "context", "orchestrator_read", resource=f"ticket/{box.ctx.session_id}")
+        details = invoke(box, "context", "orchestrator_read", resource="ticket")
         assert [json.loads(note)["text"] for note in details["notes"]] == expected
 
 
@@ -189,7 +218,7 @@ def test_image_and_text_in_one_native_call_batch_reach_model_in_protocol_order(t
     image_data = io.BytesIO()
     Image.new("RGB", (12, 6), "blue").save(image_data, format="PNG")
     files = {"sample.png": image_data.getvalue(), "note.txt": "图注".encode()}
-    # 仅替换云端文件字节来源，Toolbox、作业挂起和原生工具消息都按生产方式执行。
+    # 仅替换沙箱文件字节来源，Toolbox、作业挂起和原生工具消息都按生产方式执行。
     monkeypatch.setattr(sandbox_tool, "workspace_file", lambda job, file_path, limit: files[file_path])
     received = []
 
@@ -382,16 +411,12 @@ def test_invalid_tool_request_returns_error_without_side_effect(tmp_path, name, 
         assert db.execute("SELECT task_sid FROM messages").fetchone()[0] == box.ctx.session_id
 
 
-@pytest.mark.skipif(os.getenv("SUPERAGENT_TEST_E2B") != "1", reason="真实 E2B 测试需显式开启")
+@pytest.mark.skipif(os.getenv("SUPERAGENT_TEST_SBX") != "1", reason="真实 Docker Sandboxes 测试需显式开启")
 @pytest.mark.parametrize(("command", "timed_out", "code"), [
     ("printf marker >&2; exit 7", False, 7),
     ("sleep 20", True, None),
 ], ids=["nonzero-exit", "deadline"])
 def test_real_shell_preserves_command_failure_and_deadline(tmp_path, track_live_workspace, command, timed_out, code):
-    from dotenv import load_dotenv
-
-    load_dotenv()
-    sandbox_tool.require_e2b_key()
     store = Store(tmp_path / "db")
     track_live_workspace(store.path)
     box = open_task(store, Router(store), "shell", "检查命令状态")

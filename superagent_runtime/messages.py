@@ -72,7 +72,7 @@ def reply_context(db, chat_sid, message, trigger_id):
     parent = message["meta"]["parentId"]
     if parent is None:
         return None
-    reference = {"message_id": parent, "read": f"trigger/{trigger_id}/parent"}
+    reference = {"message_id": parent, "read": {"resource": "parent", "trigger_id": trigger_id}}
     original = read_message(db, chat_sid, parent, message["source"])
     if original:
         reference.update(sender_id=original["sender_id"], at=original["at"],

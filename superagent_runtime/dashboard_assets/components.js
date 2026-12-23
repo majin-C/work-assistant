@@ -1,5 +1,5 @@
 export const stateLabels = {
-  ready: "排队中", running: "运行中", waiting: "等待中", review: "待核对",
+  pausing: "暂停中", paused: "已暂停", ready: "排队中", running: "运行中", waiting: "等待中", review: "待核对",
   done: "已完成", failed: "失败", idle: "空闲", stopped: "已停止", interrupted: "租约已过期",
 };
 

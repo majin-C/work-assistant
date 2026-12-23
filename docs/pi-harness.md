@@ -14,7 +14,7 @@ flowchart LR
     A --> M[DeepSeekProvider 协议适配]
     M --> D[llm.request / DeepSeek HTTP]
     A --> T[Pi AgentTool]
-    T --> B[Toolbox / 协调工具 / E2B Bash Job]
+    T --> B[Toolbox / 协调工具 / 本地沙箱 Bash Job]
     A --> P[s08 四步上下文整理]
     P --> F[Session 工作区原文归档]
     P --> D
@@ -23,9 +23,14 @@ flowchart LR
     W --> E[任务结果 / SSE / 飞书投递]
 ```
 
-- Pi 决定模型响应后是否调用工具、如何验证参数、怎样组织工具结果和继续请求模型。已删除原来的手写循环。一个轮次最多进行 12 次普通模型请求，压缩请求另计。
+- Worker 和 Router 共用 Pi 循环，均不限制模型决策步数。每次模型回复可包含多个工具，整批结果返回后继续请求模型。模型给出最终答复、输入被退回、任务被停止或发生未恢复异常时结束。等待作业只会挂起该轮，恢复时沿用已有检查点。
+- 步骤编号用于保存和重放检查点，不会触发强制汇总或撤销工具。上下文整理产生的摘要只服务于后续推理。单次请求的输出上限、超时、重试和只读记忆深查限制独立保留。
 - `DeepSeekProvider` 是 Pi 的模型协议接口，将 Pi 消息转换为现有 HTTP 传输格式。HTTP 传输仍使用项目已安装的 OpenAI SDK，保留原来的凭证、模型、错误清理和两次尝试总预算。当前不推送 token 或推理内容事件。
-- 各角色通过自己的 Toolbox 授权工具。命令由 Job 状态机登记并交给 E2B，输出按 Session 工作区提交。
+- [DeepSeek 官方模型说明](https://api-docs.deepseek.com/quick_start/pricing/)列出的 `deepseek-flash` 与 `deepseek-v4-pro` 在官方端点的 Worker 输出上限设为 16,384 tokens，SDK 超时参数设为 180 秒。Router 与其他端点的 Pi 模型调用维持 4,096 tokens 和 60 秒。
+- `finish_reason=length` 表示本次输出被截断。系统不执行该批工具，在当前 HTTP 调用的重试预算内提示分段生成。空回复、工具参数 JSON 不完整、参数不是对象及同批调用 ID 重复也会收到相应纠正提示。原始残片不会拼入下一条命令。字段类型、必填项以及工具权限按 Pi 与业务工具原有规则处理。网络和协议错误共享同一次重试，服务端明确拒绝内容时直接结束。
+- 即使 `finish_reason=stop`，正文含有 DSML 调用标记或在未声明工具时返回调用也会被拒绝。系统不会提取其中的命令，也不会发送含标记的正文。纯文本请求重试时只要求给出简短答复。
+- Pi 的 `on_response` 钩子将每次传输的统计保存为 `model.attempt` 事件，按轮次、步骤键和租约代次关联。每条记录包含重试序号、停止原因、输入与输出用量、输出上限以及本地生成的错误类别。用量缺失时留空。这些统计和看板不包含模型正文、调用参数、凭据或供应商原始错误。
+- 各角色通过自己的 Toolbox 授权工具。命令由 Job 状态机登记并交给本地 Docker Sandboxes，输出按 Session 工作区提交。
 - Worker 进程可以处理不同 Session。每个逻辑 Session 在 `agent_contexts` 中保存自己的消息视图，同一 Session 的业务轮次由原队列规则串行处理。Worker 后续输入不再额外拼接最近五轮结果，历史模型消息由 Pi 上下文承接。
 
 ## 检查点与中断时间轴

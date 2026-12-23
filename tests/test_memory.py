@@ -457,8 +457,9 @@ def test_feishu_dream_command_delivers_to_the_initiating_chat(tmp_path, text):
     assert run_worker(store, dream.run_turn, queue="dream", once=True)
     while gateway.deliver_one():
         pass
-    assert [item[0] for item in sent] == ["platform-message"]
-    assert "新增 0 条" in sent[0][1]
+    # Dream 是专门命令，确认收件后直接发送整理结果，不走 Worker 开启回执。
+    assert sent[0] == ("platform-message", "消息已接收")
+    assert len(sent) == 2 and sent[1][0] == "platform-message" and "新增 0 条" in sent[1][1]
 
 
 def test_recall_keeps_the_original_snapshot_after_a_new_publication(tmp_path, monkeypatch, configured_embedding):

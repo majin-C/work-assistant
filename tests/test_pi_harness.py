@@ -45,6 +45,8 @@ class Box:
         self.waiting = waiting
         self.lose_lease = lose_lease
         self.handed_back = False
+        # 与生产工具箱一致，未发起用户澄清。
+        self.waiting_user = False
         self.compact_requested = False
         self.builtins = SimpleNamespace(directory=Path(ctx.store.path).parent / "workspaces" / ctx.session_id)
         self.registry = {"work": (Arguments, "执行测试工作")}
@@ -53,7 +55,7 @@ class Box:
         return [{"type": "function", "function": {"name": "work", "description": "执行测试工作",
                 "parameters": Arguments.model_json_schema()}}]
 
-    def filter_steers(self, index, bodies):
+    def filter_steers(self, index, bodies, history):
         return bodies
 
     def execute(self, key, name, arguments):
@@ -82,6 +84,42 @@ def archive_evidence(messages):
                 and message["content"].startswith('{"session_archive_evidence":')):
             return json.loads(message["content"])["session_archive_evidence"]
     return []
+
+
+@pytest.mark.parametrize("role", ["worker", "router"])
+def test_long_tool_loop_stops_on_model_answer(tmp_path, monkeypatch, role):
+    """真实 Pi 和 SQLite 连续走过第 50 与 150 步，两种角色都能继续调用工具、正常结束。"""
+    store = Store(tmp_path / "db")
+    turn = store.submit(store.create_session(), {"message": "验证长任务"})
+    decisions = 0
+
+    def model(messages, **options):
+        nonlocal decisions
+        # 上下文压缩可能另行请求摘要。只统计带工具的主循环请求，验证最后一步的结果可见。
+        if not options.get("tools"):
+            return {"role": "assistant", "content": "已整理先前记录"}
+        decisions += 1
+        assert decisions <= 152
+        if decisions == 152:
+            assert messages[-1]["tool_call_id"] == "call-151"
+            return {"role": "assistant", "content": "工作已完成"}
+        reply = tool()
+        reply["tool_calls"][0]["id"] = f"call-{decisions}"
+        return reply
+
+    def agent(ctx):
+        box = Box(ctx)
+        box.role = role
+        return harness.run_loop(ctx, "检查进度", ctx.prompt, box, active_request=ctx.prompt["message"])
+
+    monkeypatch.setattr(llm, "request", model)
+    assert run_worker(store, agent, once=True)
+    with store.connection() as db:
+        state, output, error = db.execute("SELECT state,output,error FROM turns WHERE id=?", (turn,)).fetchone()
+        tools = {r[0] for r in db.execute("SELECT key FROM steps WHERE turn=? AND key GLOB 'pi.tool.*'", (turn,))}
+    assert state == "done", error
+    assert decisions == 152 and tools == {f"pi.tool.{i}.0" for i in range(151)}
+    assert json.loads(output) == {"reply": "工作已完成"}
 
 
 def test_first_request_sees_fact_from_newly_compacted_history(tmp_path, monkeypatch):

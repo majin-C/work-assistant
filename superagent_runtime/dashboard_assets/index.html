@@ -5,8 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>SuperAgent · 运行看板</title>
-  <link rel="stylesheet" href="/dashboard/assets/dashboard.css">
-  <script type="module" src="/dashboard/assets/dashboard.js"></script>
+  <!-- 导航、进程池容量图和状态表同步更新，避免旧缓存打开新页面时退回任务看板。 -->
+  <link rel="stylesheet" href="/dashboard/assets/dashboard.css?v=bindings2">
+  <script type="module" src="/dashboard/assets/dashboard.js?v=bindings5"></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -19,10 +20,13 @@
         <p>运行看板</p>
         <a data-nav="tasks" href="/dashboard"><span class="nav-icon board-icon" aria-hidden="true"></span>任务状态</a>
         <a data-nav="execution" href="/dashboard?view=execution"><span class="nav-icon flow-icon" aria-hidden="true"></span>执行环节</a>
+        <a data-nav="repositories" href="/dashboard?view=repositories"><span class="nav-icon repo-icon" aria-hidden="true"></span>仓库管理</a>
+        <a data-nav="processes" href="/dashboard?view=processes"><span class="nav-icon process-icon" aria-hidden="true"></span>进程状态</a>
       </div>
       <div class="nav-group">
-        <p>知识库</p>
+        <p>约束信息</p>
         <a data-nav="memory" href="/dashboard?view=memory"><span class="nav-icon memory-icon" aria-hidden="true"></span>Memory</a>
+        <a data-nav="systemPrompt" href="/dashboard?view=systemPrompt"><span class="nav-icon prompt-icon" aria-hidden="true"></span>System Prompt</a>
       </div>
     </nav>
     <div class="sidebar-footer">

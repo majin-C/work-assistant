@@ -61,6 +61,13 @@ small { font-size: 12px; }
 }
 .flow-icon::after { right: 0; }
 .memory-icon::before { content: ""; position: absolute; inset: 3px 3px 4px; border-block: 1px solid; }
+.prompt-icon::before {
+  content: ""; position: absolute; left: 3px; right: 3px; top: 4px; height: 1px;
+  background: currentColor; box-shadow: 0 3px currentColor, 0 6px currentColor;
+}
+/* 三列柱形图标对应进程池的负载。 */
+.process-icon::before { content: ""; position: absolute; bottom: 2px; left: 2px; width: 2px; height: 4px;
+  background: currentColor; box-shadow: 3.5px -4px currentColor, 3.5px 0 currentColor, 7px -2px currentColor, 7px 0 currentColor; }
 .sidebar-footer { margin-top: auto; display: grid; gap: 8px; }
 .sidebar-footer > .connection { padding-inline: 8px; }
 .github-account { position: relative; min-width: 0; }
@@ -141,6 +148,47 @@ small { font-size: 12px; }
 .meta { margin-top: 10px; color: var(--muted); font-size: 13px; }
 .toolbar { min-height: 42px; margin-top: 13px; font-size: 13px; }
 .toolbar label { color: var(--muted); }
+/* 标题始终展示本任务内的轮次总数。全局 ID 留作排查日志，使用次要颜色。 */
+.toolbar h2 { font-size: 16px; }
+.collapse-turns { margin-left: auto; min-height: 32px; padding: 5px 10px; font-size: 12px; }
+.turn-history { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.turn-group {
+  min-width: 0; background: var(--paper); border: 1px solid var(--line); border-radius: 12px;
+  scroll-margin-top: 14px;
+}
+.turn-group[open] { border-color: #afbed6; box-shadow: 0 2px 7px #37425f0a; }
+.turn-group > summary {
+  display: flex; align-items: center; gap: 12px; padding: 14px 17px;
+  font-size: 14px; cursor: pointer; border-radius: 11px; list-style: none;
+}
+.turn-group > summary::-webkit-details-marker { display: none; }
+.turn-group > summary:hover, .turn-group[open] > summary { background: #eff4fc; color: #283f68; }
+.turn-group[open] > summary { border-radius: 11px 11px 0 0; border-bottom: 1px solid var(--line); }
+/* 使用原生 details/summary 实现键盘操作和展开语义，只定制方向标记。 */
+.turn-group > summary::before {
+  content: ""; width: 7px; height: 7px; flex: none; border: solid var(--accent);
+  border-width: 0 2px 2px 0; transform: rotate(-45deg); margin-right: 3px;
+}
+.turn-group[open] > summary::before { transform: rotate(45deg); margin-top: -4px; }
+.turn-id { margin-left: auto; font-variant-numeric: tabular-nums; }
+.turn-position { color: var(--accent); font-size: 12px; }
+.turn-position:empty, .turn-count:empty { display: none; }
+.turn-body { min-width: 0; padding: 10px 14px 14px; font-size: 13px; overflow-wrap: anywhere; }
+.turn-body .meta { margin-top: 0; }
+.turn-body a { color: var(--accent); }
+.turn-body a:hover { text-decoration: underline; }
+.turn-link { margin-left: auto; font-size: 12px; }
+.turn-body table { min-width: 535px; }
+.turn-body td:first-child { width: 15%; white-space: nowrap; }
+.turn-body td:nth-last-child(-n+3) { width: 15%; }
+/* 原因紧随对应工具。过滤只影响本轮表体，保留表头、GitHub 阶段和旁边已展开的轮次。 */
+.turn-body.issues-only tbody tr:not(:has(.tool-reason)) { display: none; }
+.tool-reason { margin-top: 5px; color: #795312; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.tool-reason[data-state="failed"] { color: #933342; }
+.tool-reason[data-state="stopped"] { color: var(--muted); }
+.tool-filter { padding: 4px 9px; min-height: 30px; font-size: 12px; color: #863b42; }
+.tool-filter[aria-pressed="true"] { background: #fbe8ea; border-color: #e4bec5; }
+.delivery-stage { min-width: 0; }
 .session-links { display: flex; flex-wrap: wrap; gap: 5px; padding: 4px; border: 1px solid #e0e4eb; border-radius: 11px; background: #edf0f5; }
 .session-link { display: inline-flex; align-items: center; gap: 6px; padding: 7px 8px; border-radius: 7px; font-size: 12px; color: #536078; }
 .session-link strong { color: #253651; font-variant-numeric: tabular-nums; }
@@ -177,6 +225,7 @@ a.card:hover, a.card[aria-current="page"] { border-color: #8499bb; background: #
 }
 .badge[data-state="done"] { background: #e2f0e8; color: #315e4d; }
 .badge[data-state="failed"], .badge[data-state="interrupted"] { background: #f7e3e5; color: #903b46; }
+.badge[data-state="paused"], .badge[data-state="pausing"] { background: #e6edff; color: #26478a; }
 .badge[data-state="waiting"], .badge[data-state="review"] { background: #f5ead6; color: #795312; }
 .badge[data-state="idle"], .badge[data-state="stopped"] { background: #ebedf1; color: #566171; }
 .empty { padding: 24px 12px; color: var(--muted); font-size: 13px; text-align: center; }
@@ -189,6 +238,35 @@ a.support-item:hover { border-color: #8499bb; }
 
 .surface { border: 1px solid white; border-radius: var(--radius); padding: 14px; background: #f8f9fdd9; min-width: 0; }
 .surface h2 { font-size: 16px; margin-bottom: 10px; }
+/* 两个池共用比例刻度，空位保持浅灰，忙碌和空闲都有数字与文字标记。 */
+.pool-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.worker-pool, .process-list { padding: 17px 20px; }
+.pool-head, .pool-stats, .process-state, .process-name { display: flex; align-items: center; gap: 8px; }
+.pool-head { justify-content: space-between; }
+.pool-head h2 { margin: 0; }
+.pool-capacity { font-size: 14px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.pool-capacity strong { font-size: 24px; color: #253651; }
+.pool-meter { display: flex; gap: 5px; margin: 12px 0; }
+.pool-meter span { flex: 1; height: 9px; background: #e0e5ee; border-radius: 4px; }
+.pool-stats { gap: 6px 18px; font-size: 13px; color: var(--muted); flex-wrap: wrap; }
+.pool-stats strong { font-variant-numeric: tabular-nums; color: #253651; }
+.pool-stats span:not(.pool-queue)::before { content: ""; display: inline-block; width: 8px; height: 8px;
+  border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+.pool-meter .idle, .pool-stats .idle::before { background: #539b88; }
+.pool-meter .busy, .pool-stats .busy::before { background: #496eac; }
+.pool-meter .pending, .pool-stats .pending::before { background: #d5a14c; }
+.pool-queue { margin-left: auto; }
+.pool-policy { margin: 10px 4px 13px; }
+.process-list .pool-head { margin-bottom: 10px; }
+.process-list table { min-width: 620px; }
+.process-list th, .process-list td { padding: 9px 8px; }
+.process-list td:not(:nth-child(4)) { white-space: nowrap; }
+.process-list td:nth-child(4) { overflow-wrap: anywhere; min-width: 100px; }
+.process-list a { color: var(--accent); }
+.process-list a:hover { text-decoration: underline; }
+.process-state small { color: var(--muted); }
+.process-state .badge[data-state="idle"], .process-state .badge[data-state="running"] { background: #e0f0ea; color: #29604f; }
+.process-state .badge[data-state="starting"], .process-state .badge[data-state="restarting"] { background: #f5ead6; color: #795312; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { padding: 11px; text-align: left; border-bottom: 1px solid var(--line); }
@@ -245,6 +323,21 @@ dialog::backdrop { background: #17223272; }
 .model-dialog-footer p { flex: 1 1 200px; overflow-wrap: anywhere; }
 .model-dialog-footer p:empty { display: none; }
 
+/* System Prompt 编辑页沿用看板卡片，正文区域保持白底黑字与独立纵向滚动。 */
+.system-prompt-panel { padding: 16px; background: #fbfcfe; }
+.system-prompt-editor {
+  display: block; width: 100%; min-height: clamp(360px, 55vh, 680px); padding: 18px 20px;
+  resize: vertical; border: 1px solid #bfc7d5; border-radius: 12px; background: #fff;
+  color: #161b26; font: 15px/1.85 Inter, "Segoe UI", "Microsoft YaHei", sans-serif;
+  tab-size: 2; white-space: pre-wrap;
+}
+.system-prompt-editor:focus-visible { border-color: #4566a2; outline-offset: 1px; }
+.system-prompt-editor:disabled { cursor: wait; opacity: .72; }
+.system-prompt-meta { margin-top: 10px; color: var(--muted); font-size: 12px; text-align: right; }
+.prompt-status[data-state="failed"] { color: #933342; }
+.prompt-status[data-state="conflict"] { color: #795312; }
+.prompt-status[data-state="saved"] { color: #315e4d; }
+
 @media (max-width: 1000px) {
   body { grid-template-columns: 176px minmax(0, 1fr); }
   .lane { padding: 10px; }
@@ -255,7 +348,9 @@ dialog::backdrop { background: #17223272; }
   .sidebar { height: auto; position: static; padding: 10px 12px; border: 0; border-bottom: 1px solid white; gap: 4px; }
   .brand { padding: 1px 4px 7px; }
   .sidebar nav { display: flex; flex-wrap: wrap; gap: 4px; }
-  .nav-group { display: flex; padding: 0; border: 0; }
+  .nav-group { display: flex; flex-wrap: wrap; padding: 0; border: 0; }
+  .pool-cards { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .worker-pool, .process-list { padding: 12px; }
   .nav-group p { display: none; }
   .nav-group a { padding: 7px; }
   .sidebar-footer { padding: 3px 4px 0; border: 0; }
@@ -267,4 +362,32 @@ dialog::backdrop { background: #17223272; }
 }
 @media (max-width: 560px) {
   .split { grid-template-columns: minmax(0, 1fr); }
+  /* 允许轮次标记换行。步骤表格只在卡片内横向滚动，页面其他控件保持可见。 */
+  .turn-group > summary { flex-wrap: wrap; padding: 12px; gap: 6px 8px; font-size: 13px; }
+  .turn-body { padding: 9px; }
+}
+
+/* 仓库表单与绑定清单使用同一栅格，窄屏按群、仓库、命令的顺序阅读。 */
+.repo-icon { border-left-width: 4px; }
+.repo-editor, .repo-list { padding: 22px; background: var(--paper); margin-bottom: 18px; }
+.repo-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.repo-actions h2 { margin: 0; }
+.repo-form, .repo-row { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 18px; }
+.repo-form { margin: 18px 0 12px; }
+.repo-form label { font-size: 14px; font-weight: 600; min-width: 0; }
+.repo-form label:last-of-type, .repo-form .repo-actions { grid-column: 1 / -1; }
+.repo-form select, .repo-form textarea {
+  display: block; width: 100%; margin-top: 8px; border: 1px solid #c8d0de; border-radius: 9px;
+  background: white; font-weight: 400; padding: 11px; color: inherit;
+}
+.repo-form textarea { resize: vertical; font: 14px/1.55 Consolas, monospace; }
+.repo-form p, .repo-help, .repo-feedback, .repo-row small { font-size: 13px; color: var(--muted); line-height: 1.6; }
+.repo-feedback:not(:empty) { margin-top: 12px; color: #176745; }
+.repo-feedback[data-error=true], .repo-remove { color: #a23039; }
+.repo-row { grid-template-columns: minmax(0,1fr) minmax(0,1fr) auto; align-items: center; padding: 16px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.repo-row a { color: var(--accent); font-weight: 600; }
+.repo-row small, .repo-row code { display: block; margin-top: 6px; white-space: pre-wrap; }
+@media (max-width: 900px) {
+  .repo-row, .repo-form { grid-template-columns: minmax(0,1fr); gap: 12px; }
+  .repo-row .repo-actions { justify-content: flex-start; }
 }

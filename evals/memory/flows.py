@@ -186,7 +186,7 @@ def assert_settled(observed):
         raise RuntimeError("评测轮次未正常结算 " + str(observed["error"]))
     for job in observed["jobs"]:
         if job["state"] in ("failed", "review") or (job["result"] is not None and "timed_out" not in job["result"]):
-            raise RuntimeError("E2B Bash 作业未正常记录 " + str(job.get("error") or job.get("result")))
+            raise RuntimeError("本地沙箱 Bash 作业未正常记录 " + str(job.get("error") or job.get("result")))
 
 
 def freeze_controlled(ctx, key, body, trace):

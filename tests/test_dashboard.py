@@ -29,7 +29,7 @@ def _assign(store, room):
 
 def test_dashboard_model_updates_only_saved_model_fields(tmp_path):
     env = tmp_path / ".env.custom"
-    unrelated = b"# deployment\r\nE2B_API_KEY='fixture-other'\r\n"
+    unrelated = b"# deployment\r\nOTHER_SERVICE_KEY='fixture-other'\r\n"
     env.write_bytes(unrelated + b"DEEPSEEK_API_KEY='fixture-current'\r\n")
     store = Store(tmp_path / "db")
     with TestClient(create_app(store, env_file=env), base_url="http://127.0.0.1:8000") as client:
@@ -73,6 +73,8 @@ def test_dashboard_shows_authoritative_github_delivery(tmp_path):
                        VALUES(?,?,(SELECT id FROM messages WHERE task_sid=?),'team/demo','私有命令','main',?,?,?)""",
                    (sid, turn, sid, "a" * 40, json.dumps({"exit_code": 0, "stdout": "私有输出"}),
                     json.dumps({"url": url})))
+        db.execute("INSERT INTO github_issues(sid,number,url) VALUES(?,2,?)",
+                   (sid, "https://github.com/team/demo/issues/2"))
         db.executemany("INSERT INTO jobs(id,turn,key,name,args,policy,state,result) VALUES(?,?,?,?,'{}','safe','done',?)",
                        [(name, turn, name, name, result) for name, result in (
                            ("github_prepare", "{}"), ("github_verify", '{"exit_code":0}'), ("github_publish", "{}"))])
@@ -82,7 +84,17 @@ def test_dashboard_shows_authoritative_github_delivery(tmp_path):
         result = response.json()["github_delivery"]
         assert result["base_commit"] == "a" * 40 and result["verify_exit_code"] == 0
         assert result["pull_request_url"] == url
+        assert result["issue_url"] == "https://github.com/team/demo/issues/2"
         assert [stage["state"] for stage in result["stages"]] == ["done", "done", "done"]
+
+        # 验收命令结算成功但业务执行失败，不能让 SQLite 把非数字的 error 文本当成假值。
+        with store.transaction() as db:
+            db.execute("UPDATE jobs SET result=? WHERE turn=? AND name='github_verify'",
+                       (json.dumps({"error": "验收命令未通过。", "exit_code": 1,
+                                    "stderr": "AssertionError: 私有内容", "command": "私有命令"}), turn))
+        failed = client.get(f"/api/dashboard/tasks/{sid}")
+        stage = failed.json()["github_delivery"]["stages"][1]
+        assert stage["state"] == "failed" and "断言未通过" in stage["reason"] and "私有" not in failed.text
 
 
 def test_dashboard_archives_and_restores_session_without_replacing_workspace(tmp_path):
@@ -205,6 +217,111 @@ def test_dashboard_lists_multiple_chats_and_keeps_turns_scoped(tmp_path):
         assert client.get(f"{path}/missing").status_code == 404
 
 
+def test_task_history_includes_every_turn_and_loads_only_requested_steps(tmp_path):
+    """任务内的序号不能用全局 ID 推算。超过看板每页 12 条时，最早的轮次也应可访问。"""
+    store = Store(tmp_path / "db")
+    task = _assign(store, "history")
+    sid, first = task["ticket_id"], task["turn_id"]
+
+    def first_round(ctx):
+        # 第一轮有模型记录，其他空轮次也要出现在历史列表，不能复用第一轮步骤。
+        ctx.effect("pi.model.0", lambda: "私有模型回复", replay="safe", observation=("model", "历史模型"))
+        return {"reply": "私有答复"}
+
+    assert run_worker(store, first_round, once=True)
+    other = _assign(store, "other")
+    ids = [first]
+    with store.transaction() as db:
+        # 人为交错全局编号，同时保留失败、执行队首及后续尚未调度的轮次。
+        for _ in range(31):
+            ids.append(store.new_turn(db, sid, {"message": "私有正文"}))
+        db.execute("UPDATE turns SET state='done' WHERE sid=? AND id<?", (sid, ids[-2]))
+        db.execute("UPDATE turns SET state='failed' WHERE id=?", (ids[1],))
+
+    with TestClient(create_app(store)) as client:
+        url = f"/api/dashboard/tasks/{sid}"
+        # 深链接同样要读取最新 HTML，防止刷新数据时仍使用不认识错误摘要的旧版前端。
+        html = client.get("/dashboard", params={"task": sid, "turn": first})
+        assert html.status_code == 200 and html.headers["cache-control"] == "no-store"
+        current = client.get(url).json()
+        assert [item["turn_id"] for item in current["turns"]] == ids[::-1]
+        assert current["selected_turn"] == ids[-2] and current["steps"] == []
+        assert current["turns"][-2]["state"] == "failed"
+        historical = client.get(url, params={"turn": first})
+        assert historical.json()["turns"] == current["turns"]
+        assert historical.json()["selected_turn"] == first and "私有" not in historical.text
+        assert historical.json()["steps"][-1]["name"] == "历史模型"
+        assert client.get(url, params={"turn": other["turn_id"]}).status_code == 404
+
+
+@pytest.mark.parametrize(("index", "model_failed"), [(50, False), (150, False), (151, True)])
+def test_model_resume_requires_a_failed_request_at_any_step(tmp_path, index, model_failed):
+    """步数再多也只根据实际模型失败开放续跑，单独完成输入准备时不允许补发请求。"""
+    store = Store(tmp_path / "db", memory_dir=tmp_path / "memory")
+    assigned = _assign(store, "long-task")
+    sid, turn = assigned["ticket_id"], assigned["turn_id"]
+
+    def fail(ctx):
+        def reject():
+            raise RuntimeError("模拟中断")
+
+        ctx.effect(f"pi.prepare.{index}", lambda: [], replay="safe")
+        if model_failed:
+            return ctx.effect(f"pi.model.{index}", reject, replay="safe", observation=("model", "deepseek-flash"))
+        reject()
+
+    assert run_worker(store, fail, once=True)
+    with TestClient(create_app(store), base_url="http://127.0.0.1:8000") as client:
+        url = f"/api/dashboard/tasks/{sid}"
+        assert client.get(url).json()["resume_epoch"] == (1 if model_failed else None)
+        resume = f"{url}/turns/{turn}/resume?epoch=1"
+        assert client.post(resume, json={}).status_code == (202 if model_failed else 409)
+        assert client.post(resume, json={}).status_code == 409
+
+
+@pytest.mark.parametrize("blocker", ["archived", "stopped", "new_turn", "review", "running", "other_task", "tool"])
+def test_model_resume_requires_current_failed_worker_boundary(tmp_path, blocker):
+    """页面上的旧按钮没有继续执行的权限。写事务必须重新检查当前状态和失败类型。"""
+    store = Store(tmp_path / "db", memory_dir=tmp_path / "memory")
+    assigned = _assign(store, "blocked")
+    sid, turn = assigned["ticket_id"], assigned["turn_id"]
+
+    def fail(ctx):
+        def reject():
+            raise RuntimeError("模拟失败，私有错误原文不能出现在看板")
+
+        # 模型步骤异常和工具步骤异常在库里都留下 running，只有模型允许续跑。
+        if blocker == "tool":
+            return ctx.effect("pi.tool.0.0", reject, replay="safe", observation=("tool", "bash"))
+        return ctx.effect("pi.model.0", reject, replay="safe", observation=("model", "deepseek-flash"))
+
+    assert run_worker(store, fail, once=True)
+    if blocker == "archived":
+        store.set_session_archived(sid, True)
+    elif blocker == "new_turn":
+        store.submit(sid, {"message": "更新的请求"})
+    elif blocker == "other_task":
+        sid = _assign(store, "unrelated")["ticket_id"]
+    elif blocker == "stopped":
+        with store.transaction() as db:
+            db.execute("UPDATE sessions SET state='stopped' WHERE id=?", (sid,))
+    elif blocker in ("review", "running"):
+        with store.transaction() as db:
+            db.execute("""INSERT INTO jobs(id,turn,key,name,args,policy,state,background)
+                          VALUES('pending',?,'op','bash','{}','never',?,1)""", (turn, blocker))
+
+    with TestClient(create_app(store), base_url="http://127.0.0.1:8000") as client:
+        url = f"/api/dashboard/tasks/{sid}"
+        detail = client.get(url, params={"turn": turn})
+        if blocker == "other_task":
+            assert detail.status_code == 404
+        else:
+            assert detail.json()["resume_epoch"] is None and "私有" not in detail.text
+        assert client.post(f"{url}/turns/{turn}/resume?epoch=1", json={}).status_code == 409
+    with store.connection() as db:
+        assert db.execute("SELECT state FROM turns WHERE id=?", (turn,)).fetchone()[0] == "failed"
+
+
 def test_dashboard_uses_the_right_routing_attempt_after_handback(tmp_path):
     store = Store(tmp_path / "db")
     router = Router(store)
@@ -266,6 +383,7 @@ def test_pi_records_model_rejection_retry_and_inline_tool_without_replaying(tmp_
             ("model", "failed"), ("model", "done"), ("tool", "failed"), ("model", "done"),
         ]
         assert steps[1]["name"].endswith("重试") and steps[2]["name"] == "skill"
+        assert steps[2]["reason"] == "未知技能，可用技能为 workspace"
         assert all(step["duration_ms"] >= 0 for step in steps)
         # 重新领取已保存轮次，Pi 读取原模型与工具检查点，观察记录保持原样。
         with store.transaction() as db:
@@ -292,6 +410,7 @@ def test_bash_queue_execution_and_cancellation_use_job_boundaries(tmp_path):
         finish_job(lease, {"exit_code": 2, "stderr": "私有命令输出"})
         done = bash_step()
         assert done["state"] == "failed" and done["queue_ms"] == running["queue_ms"]
+        assert done["reason"] == "命令未成功 · 退出码 2"
         assert done["duration_ms"] >= running["duration_ms"]
         assert "私有" not in client.get(url).text
 
@@ -304,6 +423,7 @@ def test_bash_queue_execution_and_cancellation_use_job_boundaries(tmp_path):
             "cancel", "job_kill", json.dumps({"job_id": job_id})), once=True)
         stopped = bash_step(turn)
         assert stopped["state"] == "stopped" and stopped["duration_ms"] is None
+        assert "取消" in stopped["reason"]
 
 
 def test_job_reclaims_and_unknown_results_keep_distinct_step_states(tmp_path):
@@ -321,6 +441,7 @@ def test_job_reclaims_and_unknown_results_keep_distinct_step_states(tmp_path):
         url = f"/api/dashboard/tasks/{assigned['ticket_id']}"
         steps = [step for step in client.get(url).json()["steps"] if step["name"] == "read"]
         assert [(step["attempt"], step["state"]) for step in steps] == [(1, "interrupted"), (2, "done")]
+        assert "租约" in steps[0]["reason"] and "reason" not in steps[1]
         assert steps[0]["duration_ms"] is None and steps[1]["duration_ms"] >= 0
 
         # Bash 失联时保留待核对态和排队时间，不用租约到期推测命令的结束时间。
@@ -334,3 +455,135 @@ def test_job_reclaims_and_unknown_results_keep_distinct_step_states(tmp_path):
         assert store.claim("jobs", 60, ["bash"]) is None
         review = client.get(url, params={"turn": turn}).json()["steps"][0]
         assert review["state"] == "review" and review["queue_ms"] >= 0 and review["duration_ms"] is None
+        assert "需人工核对" in review["reason"]
+
+
+def test_distinct_tool_reasons_and_private_error_output(tmp_path):
+    """同一轮两个 Bash 和一个内联工具分别失败，不能串用原因或把命令原文带到看板。"""
+    store = Store(tmp_path / "db")
+    assigned = _assign(store, "diagnostics")
+
+    def work(ctx):
+        # 旧记录只有失败状态和检查点，引入新摘要后应可直接读取，无须修改历史。
+        key = "pi.tool.0.0"
+        ctx.effect(key, lambda: {"error": "路径必须位于当前沙箱工作区"},
+                   inputs=["read", {"file_path": "私有路径"}], replay="safe")
+        with ctx.lease.write() as db:
+            store.run_step(db, ctx.session_id, ctx.id, key, "tool", "read", "failed", attempt=1)
+        ctx.start_job("pi.tool.1.0/operation", "bash", {"command": "私有命令"})
+        ctx.start_job("pi.tool.2.0/operation", "bash", {"command": "私有命令"})
+        return {"reply": "工具报错不妨碍模型汇报结果"}
+
+    assert run_worker(store, work, once=True)
+    for result in [
+        {"exit_code": 1, "stderr": '  File "/私有目录", line 15, in f\n'
+                                   "TypeError: 私有函数 missing 1 required positional argument: '私有参数'"},
+        {"exit_code": -9, "timed_out": True, "stderr": "私有输出", "stdout": "私有内容"},
+    ]:
+        finish_job(Lease(store, "jobs", store.claim("jobs", 60, ["bash"]), 60), result)
+    with TestClient(create_app(store)) as client:
+        response = client.get(f"/api/dashboard/tasks/{assigned['ticket_id']}")
+        assert "私有" not in response.text and response.json()["task"]["state"] == "done"
+        steps = [item for item in response.json()["steps"] if item["kind"] == "tool"]
+        assert [s["state"] for s in steps] == ["failed", "failed", "failed"]
+        assert [s["reason"] for s in steps] == [
+            "路径必须位于当前沙箱工作区",
+            "TypeError · 函数调用缺少必需的位置参数（第 15 行） · 退出码 1",
+            "命令执行超时 · 退出码 -9",
+        ]
+
+
+def test_immediate_rejection_and_exception_without_checkpoint(tmp_path, monkeypatch):
+    """Pi 参数拒绝没有进入工具执行器。原轮次重放时只保留一条，且不冲掉后续工具。"""
+    store = Store(tmp_path / "db", memory_dir=tmp_path / "memory")
+    assigned = _assign(store, "rejections")
+    sid, turn = assigned["ticket_id"], assigned["turn_id"]
+    responses = iter([
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "invalid", "type": "function", "function": {"name": "read", "arguments": "{}"}},
+            {"id": "missing", "type": "function", "function": {"name": "私有工具名", "arguments": "{}"}},
+            {"id": "valid", "type": "function", "function": {"name": "skill", "arguments": '{"name":"workspace"}'}},
+        ]},
+        {"role": "assistant", "content": "已检查"},
+    ])
+    monkeypatch.setattr(llm, "request", lambda *a, **kw: next(responses))
+    assert run_worker(store, run_turn, once=True)
+    with store.transaction() as db:
+        db.execute("UPDATE turns SET state='ready' WHERE id=?", (turn,))
+    assert run_worker(store, run_turn, once=True)
+    with TestClient(create_app(store)) as client:
+        response = client.get(f"/api/dashboard/tasks/{sid}")
+        assert "私有" not in response.text
+        tools = [s for s in response.json()["steps"] if s["kind"] == "tool"]
+        assert [s["name"] for s in tools] == ["read", "未知工具", "skill"]
+        assert "参数校验" in tools[0]["reason"] and "没有该工具" in tools[1]["reason"]
+        assert tools[2]["state"] == "done" and "reason" not in tools[2]
+
+        def reject():
+            raise PermissionError("私有用户和路径")
+
+        store.submit(sid, {"message": "检查异常"})
+        assert run_worker(store, lambda ctx: ctx.observe_tool("pi.tool.0.0", "read", reject), once=True)
+        failure = client.get(f"/api/dashboard/tasks/{sid}")
+        assert "私有" not in failure.text and "权限不足" in failure.json()["steps"][-1]["reason"]
+
+
+def test_pause_task_between_steps(tmp_path):
+    """在外部请求执行期间暂停，保留它的结果，同一轮恢复时只执行剩余步骤。"""
+    store = Store(tmp_path / "db")
+    task = _assign(store, "pause")
+    path = "/api/dashboard/tasks/" + task["ticket_id"]
+    calls = []
+    with TestClient(create_app(store), base_url="http://127.0.0.1:8000") as client:
+        def first():
+            calls.append("first")
+            assert client.post(path + "/pause", json={}).json()["state"] == "pausing"
+            return 42
+
+        def execute(ctx):
+            assert ctx.id == task["turn_id"]
+            assert ctx.effect("one", first) == 42
+            ctx.effect("two", lambda: calls.append("second"))
+            return {"reply": "ok"}
+
+        assert client.get(path).json()["task"]["can_pause"]
+        assert client.post(path + "/pause", json={}, headers={"Origin": "https://other.test"}).status_code == 403
+        assert run_worker(store, execute, once=True)
+        assert calls == ["first"]
+        assert client.get(path).json()["task"]["state"] == "paused"
+        # 即使重建 Store，暂停也应生效，其他会话仍然可以运行。
+        assert not run_worker(Store(tmp_path / "db"), execute, once=True)
+        other = _assign(store, "other")
+        assert run_worker(store, lambda ctx: {"reply": str(ctx.id)}, once=True)
+        assert client.get("/api/dashboard/tasks/" + other["ticket_id"]).json()["task"]["state"] == "done"
+        assert client.post(path + "/continue", json={}).json()["state"] == "ready"
+        assert run_worker(store, execute, once=True)
+        assert calls == ["first", "second"]
+        assert client.post(path + "/pause", json={}).status_code == 409
+
+
+def test_pause_task_waiting_for_job(tmp_path):
+    """排队作业不能启动，已认领的作业可以交回结果，继续时原轮次直接复用它。"""
+    store = Store(tmp_path / "db")
+    task = _assign(store, "tool")
+    path = "/api/dashboard/tasks/" + task["ticket_id"]
+
+    def execute(ctx):
+        return ctx.run_job("read-file", "read", {})
+
+    with TestClient(create_app(store), base_url="http://127.0.0.1:8000") as client:
+        assert client.post(path + "/pause", json={}).json()["state"] == "paused"
+        assert not run_worker(store, execute, once=True)
+        assert client.post(path + "/continue", json={}).status_code == 200
+        assert run_worker(store, execute, once=True)
+        assert client.post(path + "/pause", json={}).json()["state"] == "paused"
+        assert not store.claim("jobs", 30, ("read",))
+        assert client.post(path + "/continue", json={}).json()["state"] == "waiting"
+        job = store.claim("jobs", 30, ("read",))
+        assert client.post(path + "/pause", json={}).json()["state"] == "pausing"
+        finish_job(Lease(store, "jobs", job, 30), {"reply": "ok"})
+        assert client.get(path).json()["task"]["state"] == "paused"
+        assert not run_worker(store, execute, once=True)
+        assert client.post(path + "/continue", json={}).json()["state"] == "ready"
+        assert run_worker(store, execute, once=True)
+        assert client.get(path).json()["task"]["state"] == "done"

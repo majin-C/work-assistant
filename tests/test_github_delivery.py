@@ -81,8 +81,10 @@ def repository_fixture(tmp_path, monkeypatch):
     monkeypatch.setenv("SUPERAGENT_GH_CONFIG_DIR", str(tmp_path / "agent-gh"))
     monkeypatch.setenv("SUPERAGENT_GH_LOGIN", "test-agent")
     command = "python3 -c 'from pathlib import Path; assert Path(\"tracked\").read_text() == \"fixed\\n\"'"
-    monkeypatch.setenv("SUPERAGENT_GITHUB_BINDINGS", json.dumps({
-        "oc_group": {"repository": "team/demo", "verify_command": command},
+    from dotenv import set_key
+    # 使用临时配置文件，模拟多个进程读取同一份动态绑定。
+    set_key(tmp_path / ".env", "SUPERAGENT_GITHUB_BINDINGS", json.dumps({
+        "oc_group": [{"repository": "team/demo", "verify_command": command}],
     }))
     source = tmp_path / "source"
     source.mkdir()
@@ -120,6 +122,10 @@ def repository_fixture(tmp_path, monkeypatch):
 
     class LocalGithub(GithubAccess):
         drafts = []
+        issues = []
+        lose_issue = False
+        reject_issue = False
+        reject_pr = False
         lose_push = False
         lose_pr = False
 
@@ -152,11 +158,26 @@ def repository_fixture(tmp_path, monkeypatch):
                 return {"login": "test-agent", "id": 7}
             if route == "repos/team/demo":
                 return {"id": 42, "full_name": "team/demo", "default_branch": "main", "permissions": {"push": True}}
+            # 模拟远端成功写入但第一次响应丢失。查询必须排除同一账号的其他需求。
+            if route.startswith("repos/team/demo/issues?"):
+                return self.issues
+            if route == "repos/team/demo/issues":
+                if self.reject_issue:
+                    raise GithubCommandError("Issues 已禁用")
+                issue = {**payload, "number": 4, "html_url": "https://github.com/team/demo/issues/4",
+                         "user": {"id": 7}, "state": "open"}
+                self.issues.append(issue)
+                if self.lose_issue:
+                    raise GithubCommandError("模拟 Issue 响应丢失")
+                return issue
             if route.startswith("repos/team/demo/pulls?"):
                 return self.drafts
             assert route == "repos/team/demo/pulls" and payload["draft"] is True
+            if self.reject_pr:
+                raise GithubCommandError("模拟 PR 创建失败")
             sha = local_git(remote, "rev-parse", f"refs/heads/{payload['head']}").decode().strip()
             pull = {"number": 5, "html_url": "https://github.com/team/demo/pull/5", "head": {"sha": sha}}
+            pull["body"] = payload["body"]
             self.drafts.append(pull)
             if self.lose_pr:
                 raise GithubCommandError("模拟 PR 已创建但响应丢失")
@@ -180,7 +201,7 @@ def claim_stage(store, turn, name, fn, **args):
         return json.loads(db.execute("SELECT result FROM jobs WHERE id=?", (key,)).fetchone()[0])
 
 
-@pytest.mark.parametrize("mode", ["lost_responses", "conflict", "revoked", "stopped"])
+@pytest.mark.parametrize("mode", ["lost_responses", "conflict", "revoked", "stopped", "issue_failed", "pr_failed"])
 def test_publish_reconciles_existing_git_changes(repository_fixture, monkeypatch, mode):
     store, sid, turn, base, patch, remote, access, command = repository_fixture
 
@@ -198,9 +219,25 @@ def test_publish_reconciles_existing_git_changes(repository_fixture, monkeypatch
     if mode == "conflict":
         local_git(remote, "update-ref", f"refs/heads/superagent/{sid}", base)
     if mode == "revoked":
-        monkeypatch.delenv("SUPERAGENT_GITHUB_BINDINGS")
+        store.env_file.write_text("SUPERAGENT_GITHUB_BINDINGS={}", encoding="utf8")
     access.lose_push = access.lose_pr = True
-    result = claim_stage(store, turn, "github_publish", github_delivery.run_github_job, summary="已修复")
+    access.lose_issue = mode == "lost_responses"
+    access.reject_issue = mode == "issue_failed"
+    access.reject_pr = mode == "pr_failed"
+    issue = {"summary": "修复优惠券", "criteria": ["满五十元可用", "空券不抵扣"]}
+    result = claim_stage(store, turn, "github_publish", github_delivery.run_github_job, summary="已修复", issue=issue)
+    if mode == "pr_failed":
+        # GitHub 两次写入不能原子提交。PR 重试应沿用上次已成功创建的 Issue。
+        assert "error" in result and result["issue_url"].endswith("/4") and not access.drafts
+        access.reject_pr = False
+        retried = claim_stage(store, turn, "github_publish", github_delivery.run_github_job,
+                              summary="重试交付", issue=issue)
+        assert retried["issue_url"] == result["issue_url"] and retried["url"].endswith("/5")
+        assert len(access.issues) == len(access.drafts) == 1
+        return
+    if mode == "issue_failed":
+        assert result["review"] and "error" in result and not access.drafts
+        return
     if mode != "lost_responses":
         assert "error" in result and not access.drafts
         remote_refs = local_git(remote, "for-each-ref", "--format=%(refname)").decode()
@@ -213,6 +250,10 @@ def test_publish_reconciles_existing_git_changes(repository_fixture, monkeypatch
             assert "superagent/" not in remote_refs
         return
     assert result.get("url", "").endswith("/5") and len(access.drafts) == 1, result
+    assert result["issue_url"] == "https://github.com/team/demo/issues/4"
+    assert len(access.issues) == 1
+    assert all(text in access.issues[0]["body"] for text in ["修复优惠券", "满五十元可用", "空券不抵扣"])
+    assert "Closes #4" in access.drafts[0]["body"].splitlines()
     head = result["commit"]
     assert local_git(remote, "show", f"{head}:tracked") == b"fixed\n"
     assert local_git(remote, "show", f"{head}:newfile") == b"\0binary\xff"
@@ -222,40 +263,64 @@ def test_publish_reconciles_existing_git_changes(repository_fixture, monkeypatch
     # 模拟 PR 已存在但本机丢失确认，恢复后沿用原提交和已创建的 PR。
     with store.transaction() as db:
         db.execute("UPDATE github_deliveries SET pull_request=NULL,pushed=0 WHERE sid=?", (sid,))
-    assert claim_stage(store, turn, "github_publish", github_delivery.run_github_job, summary="已修复") == result
-    assert len(access.drafts) == 1
+    assert claim_stage(store, turn, "github_publish", github_delivery.run_github_job, summary="已修复", issue=issue) == result
+    assert len(access.drafts) == len(access.issues) == 1
 
 
-@pytest.mark.skipif(os.environ.get("SUPERAGENT_LIVE_GITHUB_WORKSPACE") != "1", reason="需要真实 E2B")
-def test_repository_workspace_and_verification_use_real_e2b(repository_fixture):
-    from e2b import Sandbox
-
+@pytest.mark.skipif(os.environ.get("SUPERAGENT_LIVE_GITHUB_WORKSPACE") != "1", reason="需要真实 Docker Sandboxes")
+def test_repository_workspace_and_verification_use_real_sbx(repository_fixture, track_live_workspace):
     store, sid, turn, base, _, remote, _, _ = repository_fixture
-    try:
-        prepared = claim_stage(store, turn, "github_prepare", github_delivery.run_github_job)
-        assert prepared.get("base_commit") == base, prepared
-        # 远端默认分支在准备后移动，Worker 仍使用先前确定的 Git 对象。
-        tree = local_git(remote, "rev-parse", f"{base}^{{tree}}").decode().strip()
-        later = local_git(remote, "commit-tree", tree, "-p", base, "-m", "upstream moved").decode().strip()
-        local_git(remote, "update-ref", "refs/heads/main", later)
-        bash = claim_stage(
-            store, turn, "bash", sandbox_tool.run_shell, timeout_ms=15_000, cwd=".",
-            command="test \"$(cat tracked)\" = buggy && printf 'fixed\\n' > tracked && rm removed && printf 'new\\n' > newfile",
-        )
-        assert bash["exit_code"] == 0, bash
-        # 重启采用同一 SQLite，重新准备不会覆盖 Worker 已写的内容。
-        store = Store(store.path)
-        assert claim_stage(store, turn, "github_prepare", github_delivery.run_github_job) == prepared
-        verified = claim_stage(store, turn, "github_verify", github_delivery.run_github_job)
-        assert verified.get("exit_code") == 0 and not verified.get("error"), verified
-        with store.connection() as db:
-            row = db.execute("SELECT patch,base_commit FROM github_deliveries").fetchone()
-            assert row["base_commit"] == base and b"+fixed" in row["patch"] and b"newfile" in row["patch"]
-        result = claim_stage(store, turn, "github_publish", github_delivery.run_github_job, summary="修复测试文档")
-        assert result.get("url", "").endswith("/5"), result
-    finally:
-        # 仅清理由本测试在独立数据库内创建的沙箱。
-        with store.connection() as db:
-            sandbox = db.execute("SELECT sandbox_id FROM workspace_sandboxes WHERE sid=?", (sid,)).fetchone()
-        if sandbox is not None:
-            Sandbox.kill(sandbox["sandbox_id"], request_timeout=10)
+    track_live_workspace(store.path)
+    prepared = claim_stage(store, turn, "github_prepare", github_delivery.run_github_job)
+    assert prepared.get("base_commit") == base, prepared
+    # 远端默认分支在准备后移动，Worker 仍使用先前确定的 Git 对象。
+    tree = local_git(remote, "rev-parse", f"{base}^{{tree}}").decode().strip()
+    later = local_git(remote, "commit-tree", tree, "-p", base, "-m", "upstream moved").decode().strip()
+    local_git(remote, "update-ref", "refs/heads/main", later)
+    bash = claim_stage(
+        store, turn, "bash", sandbox_tool.run_shell, timeout_ms=15_000, cwd=".",
+        command="test \"$(cat tracked)\" = buggy && printf 'fixed\\n' > tracked && rm removed && printf 'new\\n' > newfile",
+    )
+    assert bash["exit_code"] == 0, bash
+    # 重启采用同一 SQLite，重新准备不会覆盖 Worker 已写的内容。
+    store = Store(store.path)
+    assert claim_stage(store, turn, "github_prepare", github_delivery.run_github_job) == prepared
+    # 用真实工作区计算已审查的树，再核对冻结的补丁确实由该树生成。
+    reviewed = claim_stage(store, turn, "review_snapshot", sandbox_tool.TOOLS["review_snapshot"],
+                           base=tree, repository_base=base)
+    assert "+fixed" in reviewed["diff"]
+    verified = claim_stage(store, turn, "github_verify", github_delivery.run_github_job,
+                           reviewed_tree=reviewed["tree"])
+    assert verified.get("exit_code") == 0 and not verified.get("error"), verified
+    with store.connection() as db:
+        row = db.execute("SELECT patch,base_commit FROM github_deliveries").fetchone()
+        assert row["base_commit"] == base and b"+fixed" in row["patch"] and b"newfile" in row["patch"]
+    result = claim_stage(store, turn, "github_publish", github_delivery.run_github_job, summary="修复测试文档",
+                         issue={"summary": "更新文档", "criteria": ["文档示例正确"]})
+    assert result.get("url", "").endswith("/5"), result
+
+
+def test_optional_command_requires_review_and_patch(monkeypatch):
+    """不指定命令也必须先审查、冻结补丁。跳过命令不产生虚构的成功退出码。"""
+    from types import SimpleNamespace
+    from superagent_runtime.chat_agent import delivery_reply
+    from superagent_runtime.github_access import RepositoryBinding
+
+    for fields in ({}, {"verify_command": "   "}):
+        assert RepositoryBinding(repository="team/demo", **fields).verify_command == ""
+    row = dict(prepared=True, verification=None, verify_command="", patch=None)
+    task = SimpleNamespace(row=row, check_authorized=lambda: None, save=row.update)
+    monkeypatch.setattr(github_delivery, "workspace_sandbox", lambda job: None)
+    task.job = None
+    assert "error" in github_delivery.verify(task, {})
+    monkeypatch.setattr(github_delivery, "freeze_patch", lambda *args: b"")
+    assert "error" in github_delivery.verify(task, {"reviewed_tree": "tree"})
+    row["patch"] = b"reviewed"
+    assert not github_delivery.can_publish(row)
+    result = github_delivery.verify(task, {"reviewed_tree": "tree"})
+    assert "exit_code" not in result and github_delivery.can_publish(row)
+    reply = delivery_reply({"url": "pr"}, summary="修复", verification=result)["reply"]
+    assert "未配置" in reply and "退出码" not in reply
+    # 跳过记录不能用于要求执行指定命令的绑定。
+    row["verify_command"] = "pytest"
+    assert not github_delivery.can_publish(row)

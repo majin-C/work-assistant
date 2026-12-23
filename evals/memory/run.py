@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from dotenv import load_dotenv
 
 from superagent_runtime import Store, memory
-from superagent_runtime.sandbox_tool import require_e2b_key
+from superagent_runtime.docker_sandbox import require_sbx
 from superagent_runtime.memory_retrieval import MAX_RECALL_ENTRIES, EmbeddingUnavailable
 
 from .dataset import DATA, VERSION, load_dataset, questions
@@ -174,7 +174,7 @@ def parser():
     opts.add_argument("--split", choices=("all", "development", "test"), default="all")
     opts.add_argument("--variants", choices=("ordinary", "all"), default="all")
     opts.add_argument("--arm", action="append", choices=ARMS)
-    opts.add_argument("--real-jobs", action="store_true", help="在受控模型下也运行真实 E2B Bash 作业")
+    opts.add_argument("--real-jobs", action="store_true", help="在受控模型下也运行本地沙箱 Bash 作业")
     opts.add_argument("--workers", type=int, default=1)
     opts.add_argument("--lock", type=Path, help="通过校准产生的 calibration.json")
     opts.add_argument("--embedding-url")
@@ -242,7 +242,7 @@ def main(argv=None):
         case["category"] == "experience" and (not args.case or case["id"] in args.case) for case in cases.values()
     ):
         try:
-            require_e2b_key()
+            require_sbx()
         except RuntimeError as exc:
             failed_preflight = str(exc)
 

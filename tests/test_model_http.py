@@ -102,3 +102,83 @@ def test_context_length_rejection_keeps_type_without_exposing_provider_body(monk
     with pytest.raises(llm.ContextTooLong) as raised:
         llm.request([{"role": "user", "content": "请求"}])
     assert "private text" not in str(raised.value) and len(calls) == 1
+
+
+@pytest.mark.parametrize(("stop", "arguments", "error", "hint"), [
+    ("length", "{}", "模型输出被截断", "分段"),
+    ("tool_calls", '{"command":"private', "工具调用参数无效", "JSON 对象"),
+    ("tool_calls", "[]", "工具调用参数无效", "JSON 对象"),
+    ("tool_calls", '{"timeout":NaN}', "工具调用参数无效", "JSON 对象"),
+    ("stop", None, "模型返回为空", "完整"),
+])
+def test_provider_corrects_entire_reply_without_replaying_malformed_output(monkeypatch, stop, arguments, error, hint):
+    """截断、非法 JSON 与空回复共用同一个重试预算，拒绝混合批次中看似完整的第一条命令。"""
+    requests, attempts = [], []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        first = len(requests) == 1
+        calls = [{"type": "function", "id": f"call-{index}",
+                  "function": {"name": "bash", "arguments": value}}
+                 for index, value in enumerate(['{"command":"private"}', arguments])] if first and arguments else []
+        return httpx.Response(200, json={
+            "id": "test", "object": "chat.completion", "created": 1, "model": "deepseek-flash",
+            "choices": [{"index": 0, "finish_reason": stop if first else "stop",
+                         "message": {"role": "assistant", "content": "" if first else "已修正", "tool_calls": calls}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18},
+        })
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "unit-test-key")
+    monkeypatch.setattr(llm, "OpenAI", partial(OpenAI, http_client=httpx.Client(transport=httpx.MockTransport(respond))))
+    messages = [{"role": "user", "content": "写一个棋盘"}]
+    result = llm.request(messages, tools=[{"type": "function", "function": {"name": "bash"}}],
+                         max_tokens=16384, on_attempt=attempts.append)
+    assert result == {"role": "assistant", "content": "已修正"}
+    assert len(requests) == len(attempts) == 2 and requests[0]["messages"] == messages
+    assert requests[1]["messages"][:-1] == messages and hint in requests[1]["messages"][-1]["content"]
+    assert "private" not in str((requests, attempts))
+    assert attempts[0] == {"retry": 0, "max_tokens": 16384, "prompt_tokens": 10, "completion_tokens": 8,
+                           "finish_reason": stop, "error": error}
+    assert attempts[1]["error"] is None and attempts[1]["retry"] == 1
+
+
+@pytest.mark.parametrize("invalid", ["dsml", "native", "twice"])
+def test_text_summary_does_not_forward_tool_commands(monkeypatch, invalid):
+    """纯文本请求未提供工具时，仍要拦截模型在 stop 正文中生成的工具协议。"""
+    requests, attempts = [], []
+
+    def respond(request):
+        payload = json.loads(request.content)
+        requests.append(payload)
+        assert "tools" not in payload and "private-command" not in str(payload)
+        message = {"role": "assistant", "content": "已生成文件。"}
+        if len(requests) == 1 or invalid == "twice":
+            if invalid == "native":
+                message["tool_calls"] = [{"type": "function", "id": "call", "function": {
+                    "name": "bash", "arguments": '{"command":"private-command"}'}}]
+            else:
+                # 即使标签前已有合法文字也不能截取前缀作为成功答复。
+                message["content"] += "\n<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name='bash'>private-command"
+        return httpx.Response(200, json={
+            "id": "test", "object": "chat.completion", "created": 1, "model": "deepseek-flash",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": message}],
+        })
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "unit-test-key")
+    monkeypatch.setattr(llm, "OpenAI", partial(OpenAI, http_client=httpx.Client(transport=httpx.MockTransport(respond))))
+    messages = [{"role": "user", "content": "只汇总已有工作"}]
+    if invalid == "twice":
+        with pytest.raises(RuntimeError, match="正文混入工具协议"):
+            llm.request(messages, on_attempt=attempts.append)
+    else:
+        assert llm.request(messages, on_attempt=attempts.append)["content"] == "已生成文件。"
+    assert len(attempts) == len(requests) == 2 and attempts[0]["error"]
+    assert "禁止调用工具" in requests[-1]["messages"][-1]["content"]
+    assert "private-command" not in str(attempts)
+
+
+def test_worker_output_budget_depends_on_known_provider():
+    """同名的第三方模型不能被假定支持官方模型的长输出。"""
+    assert llm.worker_output_limit("deepseek-flash", "https://api.deepseek.com") == 16384
+    assert llm.worker_output_limit("deepseek-flash", "https://other.example") == 4096
+    assert llm.worker_output_limit("other", "https://api.deepseek.com") == 4096

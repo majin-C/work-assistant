@@ -1,5 +1,6 @@
-"""E2B 中的受信入口，校验工作区路径并以受限用户执行单个 Bash Job。"""
+"""Docker Sandboxes 虚拟机中的受信入口，校验工作区路径并以受限用户执行单个 Bash Job。"""
 
+import base64
 import json
 import os
 import signal
@@ -21,15 +22,15 @@ def workspace_path(value):
     """使用 Linux 路径规则，解析符号链接后仍须留在当前工作区。"""
     raw = Path(value)
     if ".." in raw.parts:
-        raise ValueError("路径必须位于当前 E2B 工作区")
+        raise ValueError("路径必须位于当前沙箱工作区")
     path = (WORKSPACE / raw).resolve()
     if not path.is_relative_to(WORKSPACE):
-        raise ValueError("路径必须位于当前 E2B 工作区")
+        raise ValueError("路径必须位于当前沙箱工作区")
     return path
 
 
 def inspect_file(payload):
-    """读取前确认文件类型、真实路径和大小，由 E2B 文件 API 传输字节。"""
+    """读取前确认真实路径和文件类型，文本与图片共用同一大小限制检查。"""
     path = workspace_path(payload["file_path"])
     info = path.stat()
     if not stat.S_ISREG(info.st_mode):
@@ -80,6 +81,13 @@ def run_command(payload, account, cancellation):
     command = ["/usr/bin/setpriv", "--no-new-privs", "/bin/bash", "--noprofile", "--norc", "-c", payload["command"]]
     environment = {"HOME": account.pw_dir, "USER": USER, "LANG": "C.UTF-8",
                    "PATH": f"{account.pw_dir}/.local/bin:/usr/local/bin:/usr/bin:/bin"}
+    if payload.get("read_only"):
+        # 先降权再由 Bubblewrap 建立私有命名空间。源码及其符号链接目标统一只读，
+        # 临时缓存随本次命令销毁。隔离工具不可用时直接失败，绝不回退到可写 Bash。
+        environment.update(HOME="/tmp", PYTHONDONTWRITEBYTECODE="1", XDG_CACHE_HOME="/tmp")
+        command = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+                   "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
+                   "--chdir", "/workspace", "--", *command]
     with subprocess.Popen(command, cwd=cwd, env=environment, user=account.pw_uid, group=account.pw_gid,
                           extra_groups=[], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, start_new_session=True) as process:
@@ -118,11 +126,18 @@ def run_command(payload, account, cancellation):
 def main():
     import pwd
 
-    operation, raw = sys.argv[1:]
-    payload = json.loads(raw)
+    # 用户输入只从标准输入读取，避免 Windows 命令行长度限制和命令拼接。
+    operation = sys.argv[1]
+    payload = json.load(sys.stdin.buffer)
     try:
-        if operation == "inspect":
-            result = inspect_file(payload)
+        if operation == "read":
+            # 读取由非特权用户执行。限制实际读取字节数，禁止文件增长造成无界输出。
+            path = Path(inspect_file(payload)["path"])
+            with path.open("rb") as stream:
+                content = stream.read(payload["limit"] + 1)
+            if len(content) > payload["limit"]:
+                raise ValueError("文件超过工具大小上限")
+            result = {"content": base64.b64encode(content).decode("ascii")}
         elif operation == "bash":
             cancellation = CANCEL_DIR / payload["job_id"]
             try:

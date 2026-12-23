@@ -7,6 +7,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
+from .feishu_content import MAX_BYTES, DocumentError, documents, render
 from .messages import Message, message_time
 from .router import Router
 from .store import pack
@@ -29,6 +30,35 @@ class FeishuAPI:
         if data.get("code") != 0 or not data.get("bot", {}).get("open_id"):
             raise RuntimeError(f"无法获取飞书机器人信息，错误码 {data.get('code')}")
         self.bot_id = data["bot"]["open_id"]
+
+    def download_file(self, message_id, file_key):
+        """使用入站事件携带的资源凭据下载原文件，无需通过历史消息接口反查。"""
+        from lark_oapi.api.im.v1 import GetMessageResourceRequest
+
+        request = (GetMessageResourceRequest.builder().message_id(message_id)
+                   .file_key(file_key).type("file").build())
+        result = self.client.im.v1.message_resource.get(request)
+        if not result.success() or result.file is None:
+            raise DocumentError(f"下载附件失败（飞书错误码 {result.code}），请检查机器人资源下载权限。")
+        return result.file.read(MAX_BYTES + 1)
+
+    def cloud_text(self, kind, token):
+        """知识库节点先解析到云文档，其他类型不冒充可读取的文档。"""
+        from lark_oapi.api.docx.v1 import RawContentDocumentRequest
+        from lark_oapi.api.wiki.v2 import GetNodeSpaceRequest
+
+        if kind == "wiki":
+            result = self.client.wiki.v2.space.get_node(GetNodeSpaceRequest.builder().token(token).build())
+            if not result.success():
+                raise DocumentError(f"读取知识库失败（飞书错误码 {result.code}），请检查节点访问权限。")
+            if result.data.node.obj_type != "docx":
+                raise DocumentError("该知识库节点不是新版飞书文档，请提供文档或导出附件。")
+            token = result.data.node.obj_token
+        result = self.client.docx.v1.document.raw_content(
+            RawContentDocumentRequest.builder().document_id(token).build())
+        if not result.success():
+            raise DocumentError(f"读取云文档失败（飞书错误码 {result.code}），请检查应用权限并将文档共享给机器人。")
+        return result.data.content
 
     def reply(self, message_id, text, request_id):
         from lark_oapi.api.im.v1 import ReplyMessageRequest, ReplyMessageRequestBody
@@ -77,8 +107,8 @@ class FeishuGateway:
         sender, message = event["sender"], event["message"]
         if sender["sender_type"] != "user" or message["chat_type"] not in ("p2p", "group"):
             return
-        if message["message_type"] != "text":
-            logger.info("已忽略非文本飞书消息 %s", message["message_id"])
+        if message["message_type"] not in ("text", "post", "file"):
+            logger.info("已忽略不支持的飞书消息类型 %s", message["message_type"])
             return
         with self.store.transaction() as db:
             db.execute(
@@ -89,36 +119,52 @@ class FeishuGateway:
             )
 
     def route_one(self):
-        """标准化、路由登记及接收完成状态在同一事务更新同一条消息。"""
-        with self.store.transaction() as db:
+        """先在写事务外读取文档，避免网络等待阻塞其他进程。提交前再次确认未被处理。"""
+        with self.store.connection() as db:
             # 每个聊天保留接收顺序。父消息仍在研判时，其他聊天可以继续推进。
             row = db.execute("""WITH heads AS (
                 SELECT *,row_number() OVER (PARTITION BY chat_type,chat_id ORDER BY seq) AS position
                 FROM messages WHERE source='feishu' AND direction='in' AND state='ready' AND raw IS NOT NULL)
                 SELECT * FROM heads h WHERE position=1 AND NOT EXISTS (
-                    SELECT 1 FROM messages p JOIN turns t ON t.id=p.router_turn
-                    WHERE t.state NOT IN ('done','failed') AND p.source=h.source AND p.chat_type=h.chat_type
-                    AND p.chat_id=h.chat_id AND p.message_id=json_extract(h.raw,'$.message.parent_id')
+                    -- 引用“消息已接收”与直接引用原请求遵守相同的等待规则，避免过早把群跟进当旁观消息。
+                    SELECT 1 FROM messages parent
+                    LEFT JOIN events e ON e.id=parent.event_id AND e.kind='message.received'
+                    JOIN messages p ON p.id=coalesce(json_extract(e.body,'$.trigger_id'),parent.id)
+                    JOIN turns t ON t.id=p.router_turn
+                    WHERE t.state NOT IN ('done','failed') AND parent.source=h.source AND parent.chat_type=h.chat_type
+                    AND parent.chat_id=h.chat_id AND parent.message_id=json_extract(h.raw,'$.message.parent_id')
                     AND p.routing_state='pending')
                 ORDER BY seq LIMIT 1""").fetchone()
             if row is None:
                 return False
             try:
-                normalized, steer_now = self.normalize(db, json.loads(row["raw"]))
-            except (ValueError, KeyError, TypeError):
-                db.execute("UPDATE messages SET state='failed' WHERE id=?", (row["id"],))
+                event = json.loads(row["raw"])
+                normalized, steer_now = self.normalize(db, event)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                db.execute("UPDATE messages SET state='failed' WHERE id=? AND state='ready'", (row["id"],))
                 logger.warning("飞书消息 %s 格式无效，已保存失败标记", row["message_id"])
                 return True
-            response = self.router.accept_message(db, normalized, steer_now=steer_now)
+            failure = None
+            try:
+                normalized["segments"] = documents(db, self.api, event["message"], normalized)
+            except DocumentError as exc:
+                failure = str(exc)
+            except Exception as exc:
+                logger.warning("飞书资料读取失败 %s，%s", row["message_id"], type(exc).__name__)
+                failure = "文件或云文档读取失败，请检查格式、权限和网络后重新发送。"
+        with self.store.transaction() as db:
+            if not db.execute("SELECT 1 FROM messages WHERE id=? AND state='ready'", (row["id"],)).fetchone():
+                return True
+            # 文件上传只登记资料；识别失败时由原消息的持久化回复流程告知用户，禁止带残缺需求派活。
+            response = self.router.accept_message(db, normalized, steer_now=steer_now,
+                                                  document_error=failure,
+                                                  upload=event["message"]["message_type"] == "file")
             logger.info("飞书消息 %s 已处理，动作 %s", row["message_id"], response["action"])
             return True
 
     def normalize(self, db, event):
         """引用归属直接查询原消息的 task_sid，机器人答复与入站消息采用同一方式。"""
         message = event["message"]
-        text = json.loads(message["content"])["text"]
-        if not isinstance(text, str):
-            raise ValueError("飞书消息的文本字段必须是字符串")
         mentions = message.get("mentions")
         if mentions is None:
             mentions = []  # 平台允许普通消息省略提及列表，或显式传入空值。
@@ -131,6 +177,9 @@ class FeishuGateway:
             created_at = datetime.fromtimestamp(int(message["create_time"]) / 1000, timezone.utc)
         except (OSError, OverflowError) as exc:
             raise ValueError("飞书消息时间超出支持范围") from exc
+        text = render(message, mentions)
+        if not isinstance(text, str):
+            raise ValueError("飞书消息的文本字段必须是字符串")
         bot_keys = [item["key"] for item in mentions if item["id"].get("open_id") == self.api.bot_id]
         # 飞书原始文本使用占位符。用事件里的机器人身份识别真正的 @，并允许它在指令前或后。
         command = text.lstrip()
@@ -153,8 +202,12 @@ class FeishuGateway:
             text = text.replace(item["key"], "@" + item["name"])
         chat_type = "direct" if message["chat_type"] == "p2p" else "group"
         parent = db.execute(
-            """SELECT task_sid FROM messages WHERE source='feishu' AND chat_type=? AND chat_id=?
-               AND message_id=? AND state='done'""",
+            # 收件回执可能早于任务分配，也可能经历退回。引用时沿事件取原请求的最新归属。
+            """SELECT CASE WHEN e.kind='message.received' THEN origin.task_sid ELSE m.task_sid END AS task_sid
+               FROM messages m LEFT JOIN events e ON e.id=m.event_id
+               LEFT JOIN messages origin ON origin.id=json_extract(e.body,'$.trigger_id')
+               WHERE m.source='feishu' AND m.chat_type=? AND m.chat_id=?
+               AND m.message_id=? AND m.state='done'""",
             (chat_type, message["chat_id"], message.get("parent_id")),
         ).fetchone()
         return Message(
@@ -178,6 +231,11 @@ class FeishuGateway:
                 WHERE m.source='feishu' AND m.direction='in' AND m.raw IS NOT NULL
                   AND e.kind IN ('task.succeeded','task.failed')
                   AND m.task_sid=t.sid AND m.task_sid=json_extract(e.body,'$.task_id')
+                  -- 原轮次可能在网关尚未创建发送记录前就被手动续跑。跳过已被取代的失败通知，
+                  -- 保留事件历史，续跑产生的新结果仍按自己的事件 ID 向原消息回复一次。
+                  AND (e.kind!='task.failed' OR NOT EXISTS (
+                      SELECT 1 FROM events q WHERE q.sid=e.sid AND q.id>e.id AND q.kind='task.queued'
+                      AND json_extract(q.body,'$.turn_id')=t.id))
                   AND coalesce(json_extract(e.body,'$.result.silent'),0)=0
                   AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.turn=t.id AND j.state IN ('ready','running'))
                   AND NOT EXISTS(SELECT 1 FROM messages d WHERE d.event_id=e.id)
@@ -185,14 +243,14 @@ class FeishuGateway:
                 SELECT e.id,e.kind,e.body,m.id FROM events e JOIN messages m
                   ON m.id=json_extract(e.body,'$.trigger_id')
                 WHERE m.source='feishu' AND m.direction='in' AND m.raw IS NOT NULL
-                  AND e.kind IN ('message.reply','message.steer_missed')
+                  AND e.kind IN ('message.received','message.started','message.reply','message.steer_missed')
                   AND NOT EXISTS(SELECT 1 FROM messages d WHERE d.event_id=e.id)
                 ORDER BY event_id LIMIT 1
             """).fetchone()
             if event:
                 origin = db.execute("SELECT * FROM messages WHERE id=?", (event["origin_id"],)).fetchone()
                 data = json.loads(event["body"])
-                if event["kind"] == "message.reply":
+                if event["kind"] in ("message.received", "message.started", "message.reply"):
                     text = data["text"]
                 elif event["kind"] == "message.steer_missed":
                     text = "当前轮已结束，这条 /立即 插话未执行。若要继续该任务，请去掉 /立即 后重发。"
@@ -216,8 +274,13 @@ class FeishuGateway:
                 )
             now = time.time()
             row = db.execute("""UPDATE messages SET state='running',epoch=epoch+1,until=?
-                WHERE seq=(SELECT seq FROM messages WHERE direction='out' AND source='feishu'
-                           AND state IN ('ready','running') AND until<=? ORDER BY seq LIMIT 1)
+                -- 同一请求按收件、开启、结算顺序发送。某条回执退避重试期间，其他请求仍可交付。
+                WHERE seq=(SELECT m.seq FROM messages m WHERE m.direction='out' AND m.source='feishu'
+                           AND m.state IN ('ready','running') AND m.until<=?
+                           AND NOT EXISTS (SELECT 1 FROM messages prior WHERE prior.sid=m.sid
+                               AND prior.direction='out' AND prior.state IN ('ready','running') AND prior.seq<m.seq
+                               AND json_extract(prior.payload,'$.meta.parentId')=json_extract(m.payload,'$.meta.parentId'))
+                           ORDER BY m.seq LIMIT 1)
                 RETURNING *""", (now + 60, now)).fetchone()
         if row is None:
             return False
@@ -256,7 +319,7 @@ class FeishuGateway:
                 stopping.wait(0.2)
 
     def refresh_names_once(self, stopping):
-        """读取有看板任务的真实飞书会话，包括接入名称查询前已存在的会话。"""
+        """仓库绑定可先于第一个任务，因此收到真实飞书消息后就查询会话名称。"""
         with self.store.connection() as db:
             conversations = db.execute(
                 """SELECT s.id,s.chat_type,s.chat_id,json_extract(m.payload,'$.sender_id') AS sender_id
@@ -264,9 +327,7 @@ class FeishuGateway:
                        SELECT seq FROM messages WHERE sid=s.id AND source='feishu'
                        AND direction='in' AND state='done' AND raw IS NOT NULL ORDER BY seq DESC LIMIT 1
                    )
-                   WHERE s.role='router' AND EXISTS (
-                       SELECT 1 FROM sessions t WHERE t.parent=s.id AND t.role IN ('worker','dream')
-                   ) ORDER BY m.seq DESC""",
+                   WHERE s.role='router' AND s.chat_type IN ('direct','group') ORDER BY m.seq DESC""",
             ).fetchall()
 
         for conversation in conversations:
